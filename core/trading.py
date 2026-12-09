@@ -1,5 +1,6 @@
 from ib_insync import Stock, MarketOrder, LimitOrder
 from core.fmt import lj, rj
+from core.universe import is_non_tradable_symbol
 
 
 class Trading:
@@ -31,6 +32,9 @@ class Trading:
 
     def _place(self, symbol, order, order_type, label, price=None):
         """统一下单逻辑"""
+        if is_non_tradable_symbol(symbol):
+            print(f"[下单拦截] {symbol} 为参考指数/不可交易符号，禁止下单")
+            return None
         try:
             contract = self._get_contract(symbol)
             trade = self.ib.placeOrder(contract, order)

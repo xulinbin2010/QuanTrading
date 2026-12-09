@@ -90,6 +90,7 @@ html.day {
   /* 选中/激活态：与深色模式相同的橙色 */
   --color-blue-900: #fff7ed;   /* info 框背景 */
   --color-blue-800: #fed7aa;   /* info 框边框 */
+  --color-blue-400: #c2410c;   /* 链接/高亮文字：白底满足 WCAG AA */
   --color-blue-300: #9a3412;   /* info 框文字 */
 
   /* 语义色：红 */
@@ -196,6 +197,7 @@ html.night {
   /* 选中/激活态：与深色模式相同的橙色 */
   --color-blue-900: #fff7ed;   /* info 框背景 */
   --color-blue-800: #fed7aa;   /* info 框边框 */
+  --color-blue-400: #c2410c;   /* 链接/高亮文字：白底满足 WCAG AA */
   --color-blue-300: #9a3412;   /* info 框文字 */
 
   /* 语义色：红 */

@@ -58,6 +58,20 @@ def run_now(task_id: str):
         raise HTTPException(status_code=404, detail=str(e))
 
 
+@router.post('/tasks/{task_id}/cancel')
+def cancel_task(task_id: str):
+    return get_scheduler().cancel_task(task_id)
+
+
+@router.get('/data-status')
+def data_status():
+    """纯本地秒级汇总美股核心池与 A 股三大板块的行情新鲜度及数据任务运行状态。"""
+    try:
+        return get_scheduler().get_data_status()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取行情状态汇总失败：{e}")
+
+
 @router.get('/runs')
 def get_runs(task_id: str = Query(None), limit: int = Query(50, le=200)):
     return get_scheduler().get_runs(task_id=task_id, limit=limit)

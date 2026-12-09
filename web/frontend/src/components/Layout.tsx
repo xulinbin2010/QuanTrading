@@ -1,20 +1,16 @@
-import { NavLink, Outlet } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
-import { getIBStatus, getExits } from '../api/client'
+import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import { useEffect, useState } from 'react'
-import { useAccount } from '../App'
-import { usePremarketBriefing } from './PremarketBriefingProvider'
+import { useQuery } from '@tanstack/react-query'
+import { getSchedulerDataStatus } from '../api/client'
 
 const NAV = [
-  { to: '/',          label: '持仓总览', icon: '📊' },
-  { to: '/scanner',   label: '市场扫描', icon: '🔭' },
-  { to: '/backtest',  label: '回测',     icon: '📈' },
-  { to: '/ai',         label: '美股AI追踪', icon: '🇺🇸' },
-  { to: '/astock',     label: 'A股AI追踪',  icon: '🇨🇳' },
-  { to: '/intel',      label: '情报中心',   icon: '🛰' },
-  { to: '/risk',       label: '风险监控',   icon: '🛡️' },
-  { to: '/scheduler', label: '任务调度', icon: '⏰' },
-  { to: '/config',    label: '系统配置', icon: '⚙️'  },
+  { to: '/',          label: '持仓总览',   icon: '📊' },
+  { to: '/backtest',  label: '回测',       icon: '📈' },
+  { to: '/scanner',   label: '市场扫描',   icon: '🔭' },
+  { to: '/cn',        label: 'A股量化',    icon: '🇨🇳' },
+  { to: '/risk',      label: '风险监控',   icon: '🛡️' },
+  { to: '/scheduler', label: '任务调度',   icon: '⏰' },
+  { to: '/config',    label: '系统配置',   icon: '⚙️' },
 ]
 
 type Theme = 'light' | 'dark' | 'system'
@@ -145,12 +141,12 @@ function ETClock() {
   useEffect(() => {
     const tick = () => {
       const now = new Date().toLocaleString('zh-CN', {
-        timeZone: 'Asia/Shanghai',
+        timeZone: 'America/New_York',
         month: '2-digit', day: '2-digit',
         hour: '2-digit', minute: '2-digit', second: '2-digit',
         hour12: false,
       })
-      setTime('北京 ' + now)
+      setTime('美东 ' + now)
     }
     tick()
     const id = setInterval(tick, 1000)
@@ -159,99 +155,103 @@ function ETClock() {
   return <span className="text-xs text-slate-400 font-mono">{time}</span>
 }
 
-function IBAccountSelector() {
-  const { data: ibStatus } = useQuery({
-    queryKey: ['ib-status'],
-    queryFn: getIBStatus,
-    refetchInterval: 30_000,
-    retry: false,
+function DataFreshnessBadge() {
+  const navigate = useNavigate()
+  const { data: status } = useQuery({
+    queryKey: ['scheduler-data-status'],
+    queryFn: getSchedulerDataStatus,
+    staleTime: 30_000,
+    refetchInterval: query => {
+      const running = query.state.data?.running_data_tasks
+      return running && Object.keys(running).length > 0 ? 4_000 : 120_000
+    },
+    refetchOnWindowFocus: false,
   })
-  const { selectedAccount, setSelectedAccount } = useAccount()
-  const [open, setOpen] = useState(false)
 
-  const connected: boolean = ibStatus?.connected ?? false
-  const accounts: string[] = ibStatus?.accounts ?? []
-  const isLive: boolean = ibStatus?.is_live ?? false
+  if (!status?.us) return null
 
-  // 连接后若还没选账号，自动选第一个
-  useEffect(() => {
-    if (connected && accounts.length > 0 && !selectedAccount) {
-      setSelectedAccount(accounts[0])
+  const freshness = status.us
+  const cn = status.cn
+  const runningTasks = Object.keys(status.running_data_tasks ?? {})
+  const isRunning = runningTasks.length > 0
+
+  const shortDate = freshness.local_as_of ? freshness.local_as_of.slice(5) : '无数据'
+  const lag = freshness.lag_trading_days
+  const phaseLabel = freshness.market_status?.label ?? ''
+
+  if (isRunning) {
+    const labelMap: Record<string, string> = {
+      data_update: '美股补齐中',
+      cn_data_update: 'A股补齐中',
+      data_health_check: '健康修复中',
+      market_scan: '因子预热中',
     }
-  }, [connected, accounts.join(',')])
-
-  const display = selectedAccount ?? accounts[0] ?? null
-
-  if (!connected) {
+    const label = runningTasks.length === 1 ? (labelMap[runningTasks[0]] ?? '数据任务运行中') : `数据任务 (${runningTasks.length})`
     return (
-      <div className="flex items-center gap-1.5 text-xs">
-        <span className="w-2 h-2 rounded-full bg-red-500" />
-        <span className="text-slate-500">IB 离线</span>
-      </div>
+      <button
+        onClick={() => navigate('/scheduler')}
+        title={`任务调度正在执行：${runningTasks.join(', ')} · 点击前往任务调度查看日志`}
+        className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-blue-500/60 bg-blue-900/30 text-blue-300 text-xs transition-colors"
+      >
+        <svg className="animate-spin h-3 w-3" viewBox="0 0 24 24" fill="none">
+          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8z" />
+        </svg>
+        <span>{label}</span>
+      </button>
     )
   }
 
-  return (
-    <div className="relative">
-      <button
-        onClick={() => accounts.length > 1 && setOpen(s => !s)}
-        className={`flex items-center gap-1.5 text-xs px-2 py-1 rounded border transition-colors
-          ${isLive
-            ? 'border-green-700 text-green-300 hover:border-green-500'
-            : 'border-yellow-700 text-yellow-300 hover:border-yellow-500'}
-          ${accounts.length <= 1 ? 'cursor-default' : 'cursor-pointer'}`}
-      >
-        <span className="w-1.5 h-1.5 rounded-full bg-green-400 flex-shrink-0" />
-        <span className={`font-semibold ${isLive ? 'text-green-300' : 'text-yellow-300'}`}>
-          {isLive ? '实盘' : '模拟'}
-        </span>
-        <span className="text-slate-500 mx-0.5">·</span>
-        <span className="font-mono">{display}</span>
-        {accounts.length > 1 && (
-          <svg className="w-3 h-3 text-slate-400 ml-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
-          </svg>
-        )}
-      </button>
+  const unfillable = freshness.unfillable_symbols ?? []
+  const unfillableNote = unfillable.length > 0
+    ? `（另有 ${unfillable.length} 只上游异常保留旧档：${unfillable.slice(0, 5).join(', ')}${unfillable.length > 5 ? '...' : ''}）`
+    : ''
+  const cnActionablePending = (cn?.total_behind ?? 0) + (cn?.total_missing ?? 0)
+  const cnSuspendedCount = (cn?.total_unfillable ?? 0) + (cn?.total_long_stale ?? 0)
+  const cnSuspendedNote = cnSuspendedCount > 0 ? `（另有停牌/退市保留旧档 ${cnSuspendedCount} 只）` : ''
+  const cnLagNote = cn?.needs_sync
+    ? ` · A股有 ${cnActionablePending} 只待补（最大落后 ${cn.max_lag_trading_days} 日）`
+    : ` · A股三板块已同步${cnSuspendedNote}`
 
-      {open && accounts.length > 1 && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-full mt-1 z-50 bg-slate-800 border border-slate-600 rounded-lg shadow-xl overflow-hidden min-w-[160px]">
-            <div className="px-3 py-1.5 text-[11px] text-slate-500 border-b border-slate-700">选择账号</div>
-            {accounts.map(acc => (
-              <button
-                key={acc}
-                onClick={() => { setSelectedAccount(acc); setOpen(false) }}
-                className={`w-full flex items-center justify-between px-3 py-2 text-xs transition-colors
-                  ${selectedAccount === acc
-                    ? 'bg-blue-600 text-white font-medium'
-                    : 'text-slate-300 hover:bg-slate-700 hover:text-white'}`}
-              >
-                <span className="font-mono">{acc}</span>
-                {selectedAccount === acc && <span className="text-blue-200 ml-2">✓</span>}
-              </button>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
+  if (freshness.status === 'up_to_date' && !cn?.needs_sync) {
+    return (
+      <button
+        onClick={() => navigate('/scheduler')}
+        title={`美股已同步至 ${freshness.local_as_of ?? '-'}（${phaseLabel}）${unfillableNote}${cnLagNote} · 点击前往任务调度`}
+        className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-600 text-slate-300 hover:border-slate-400 text-xs transition-colors"
+      >
+        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+        <span className="font-mono">行情 {shortDate}</span>
+      </button>
+    )
+  }
+
+  let label: string
+  if (freshness.status !== 'up_to_date') {
+    label = lag != null && lag > 0
+      ? `美股 ${shortDate} · 落后${lag}日`
+      : `美股 ${shortDate} · 待补齐`
+  } else {
+    label = cn.max_lag_trading_days > 0
+      ? `美股 ${shortDate} · A股落后${cn.max_lag_trading_days}日`
+      : `美股 ${shortDate} · A股待补`
+  }
+
+  return (
+    <button
+      onClick={() => navigate('/scheduler')}
+      title={`美股目标收盘日 ${freshness.target_date}（${phaseLabel}）${cnLagNote} · 点击前往任务调度统一补齐`}
+      className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-amber-700 bg-amber-900/40 text-amber-300 hover:border-amber-500 text-xs transition-colors"
+    >
+      <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+      <span className="font-mono">{label}</span>
+    </button>
   )
 }
 
 export default function Layout() {
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('sidebarCollapsed') === '1')
-  const { open: openPremarket } = usePremarketBriefing()
   useEffect(() => { localStorage.setItem('sidebarCollapsed', collapsed ? '1' : '0') }, [collapsed])
-
-  // 待确认出场红点：止损触发等人工决策时在「持仓总览」入口提醒
-  const { data: exitsData } = useQuery({
-    queryKey: ['exits-badge'],
-    queryFn: getExits,
-    refetchInterval: 60_000,
-    retry: false,
-  })
-  const pendingExits = exitsData?.pending?.length ?? 0
 
   return (
     <div className="flex h-screen bg-slate-900 text-slate-200 overflow-hidden">
@@ -263,7 +263,7 @@ export default function Layout() {
             {!collapsed && (
               <div>
                 <div className="text-sm font-bold text-slate-200">QuanTrading</div>
-                <div className="text-xs text-slate-400 mt-0.5">个人量化交易平台</div>
+                <div className="text-xs text-slate-400 mt-0.5">量化策略与回测平台</div>
               </div>
             )}
           </div>
@@ -283,19 +283,8 @@ export default function Layout() {
                 }`
               }
             >
-              <span className="text-base relative">
-                {item.icon}
-                {item.to === '/' && pendingExits > 0 && collapsed && (
-                  <span className="absolute -top-1 -right-1.5 w-2.5 h-2.5 rounded-full bg-red-500 border border-slate-800" />
-                )}
-              </span>
+              <span className="text-base">{item.icon}</span>
               {!collapsed && <span>{item.label}</span>}
-              {!collapsed && item.to === '/' && pendingExits > 0 && (
-                <span className="ml-auto min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[11px] font-bold flex items-center justify-center"
-                  title={`${pendingExits} 条待确认出场`}>
-                  {pendingExits}
-                </span>
-              )}
             </NavLink>
           ))}
         </nav>
@@ -320,20 +309,10 @@ export default function Layout() {
                 <path strokeLinecap="round" strokeLinejoin="round" d="M4 6h16M4 12h16M4 18h16" />
               </svg>
             </button>
-            <button
-              onClick={openPremarket}
-              title="盘前扫描（实时宏观快照 + 个股盘前报价）"
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded border border-blue-600/70
-                         bg-blue-600/15 text-blue-300 hover:bg-blue-600 hover:text-white
-                         text-xs font-medium transition-colors"
-            >
-              <span>📋</span>
-              <span>盘前扫描</span>
-            </button>
           </div>
           <div className="flex items-center gap-4">
+            <DataFreshnessBadge />
             <ETClock />
-            <IBAccountSelector />
             <ThemeToggle />
           </div>
         </header>

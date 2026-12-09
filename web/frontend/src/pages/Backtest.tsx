@@ -1,10 +1,34 @@
 import { useState, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { runBacktest, runWalkForward, getBacktestStatus, getBacktestResult, getBacktestHistory, getFactorRegistry, getVixAnalysis, listFactorCombos, saveFactorCombo, deleteFactorCombo, getConfig } from '../api/client'
+import { runBacktest, runWalkForward, getBacktestStatus, getBacktestResult, getBacktestHistory, getFactorRegistry, listFactorCombos, saveFactorCombo, deleteFactorCombo, getConfig } from '../api/client'
 import type { FactorCombo } from '../api/client'
 import ReactECharts from 'echarts-for-react'
 import DatePicker from '../components/DatePicker'
+import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import SymbolLink from '../components/SymbolLink'
+
+const US_BT_RULES = [
+  '美股客观严格单路 RS 动量回测：默认池 SP500+NDX，按 T 日收盘信号生成决策、T+1 开盘撮合，杜绝前瞻偏差。',
+  '包含大盘熔断（SPY / VIX / 市场宽度）、多层止损（固定硬止损 / ATR 自适应 / 分级移动止损 / RS 衰退 / 时间止损）与 MSS 市场强度自适应。',
+  '在「止损与出场参数」中调整的参数仅作用于本次回测，不会改动模拟盘或系统配置；点击交易明细中的股票代码可弹 K 线详情。',
+]
+
+const STOP_TIPS: Record<string, string> = {
+  stop_loss_pct: '单笔持仓相对买入价的固定硬止损幅度（负数），收盘触发后 T+1 开盘平仓。',
+  atr_stop_multiplier: '按买入时 14 日 ATR 波动率计算动态止损距离（倍数越大容忍波动越宽）。',
+  atr_stop_floor: 'ATR 动态止损的最深下限保护，防止高波动股止损过宽。',
+  trail_stop_activate_pct: '持仓浮盈达到该比例后激活移动止盈跟踪（第 1 档）。',
+  trail_stop_pct: '第 1 档移动止盈触发线：从持仓最高点回撤超过该比例时止盈出场。',
+  trail_stop_tier1_threshold: '浮盈进一步超过第 2 档门槛后，切换为更紧/更稳的第 2 档回撤保护。',
+  trail_stop_tier1_pct: '第 2 档移动止盈的最高点回撤触发线。',
+  trail_stop_tier2_threshold: '浮盈突破第 3 档高盈利门槛后启用的最终锁利档位。',
+  trail_stop_tier2_pct: '第 3 档移动止盈的最高点回撤触发线。',
+  rs_decay_enabled: '开启后，当持仓股相对 SPY 的 RS 动量显著衰退且已有一定浮盈时提前落袋。',
+  rs_decay_threshold: '触发 RS 衰退出场的 RS 相对强度下限阈值。',
+  rs_decay_min_profit: '仅当持仓浮盈不低于该比例时才允许 RS 衰退止盈（避免小亏割肉）。',
+  time_stop_days: '持仓达到指定交易日后仍未跑出最低预期收益，则触发时间止损释放槽位。',
+  time_stop_min_return: '时间止损考核的最低收益率门槛，到期低于该收益则平仓换股。',
+}
 
 const PERIODS = ['1mo', '3mo', '6mo', '1y']
 
@@ -15,10 +39,21 @@ function fmt(v: number) {
   return v.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
 }
 
-function SummaryCard({ label, value, color }: { label: string; value: string; color?: string }) {
+function SummaryCard({ label, value, color, tip }: { label: string; value: string; color?: string; tip?: string }) {
   return (
     <div className="bg-slate-700/50 rounded-lg p-3 border border-slate-600/50">
-      <div className="text-xs text-slate-400 mb-1">{label}</div>
+      <div className="text-xs text-slate-400 mb-1">
+        {tip ? (
+          <HoverTip title={label} body={tip} align="left">
+            <span className="inline-flex items-center cursor-help">
+              {label}
+              <TipHintIcon />
+            </span>
+          </HoverTip>
+        ) : (
+          label
+        )}
+      </div>
       <div className={`text-base font-semibold ${color ?? 'text-white'}`}>{value}</div>
     </div>
   )
@@ -93,8 +128,17 @@ function BacktestResult({ taskId }: { taskId: string }) {
         <SummaryCard label="年化收益" value={pct(s.annual_return)} color={s.annual_return >= 0 ? 'text-green-400' : 'text-red-400'} />
         <SummaryCard label="超额收益 vs SPY" value={pct(s.excess_return)} color={s.excess_return >= 0 ? 'text-green-400' : 'text-red-400'} />
         <SummaryCard label="SPY 同期" value={pct(s.spy_return)} />
-        <SummaryCard label="Sharpe" value={s.sharpe.toFixed(2)} />
-        <SummaryCard label="最大回撤" value={pct(s.max_drawdown)} color="text-red-400" />
+        <SummaryCard
+          label="Sharpe"
+          value={s.sharpe.toFixed(2)}
+          tip="年化夏普比率（超额收益 / 年化波动率），衡量单位风险换取的收益，通常 > 1.0 较优。"
+        />
+        <SummaryCard
+          label="最大回撤"
+          value={pct(s.max_drawdown)}
+          color="text-red-400"
+          tip="回测区间内净值从阶段最高点到后续最低点的最大跌幅。"
+        />
         <SummaryCard label="胜率" value={pct(s.win_rate)} />
         <SummaryCard label="交易笔数" value={String(s.total_trades)} />
       </div>
@@ -188,11 +232,8 @@ const DEFAULT_PARAMS = {
   min_cap_b: 10, max_cap_b: 5000,
   deny_industries: [] as string[],
   useCustomDate: false,
-  pool_mode: 'strict' as 'strict' | 'ai',
-  strategy: 'rs_momentum' as 'rs_momentum' | 'momentum5d',
-  hard_stop: -0.08,
-  pos_pct: 0.22,
-  ema_stop: 8,
+  pool_mode: 'strict' as const,
+  strategy: 'rs_momentum' as const,
   // 止损参数覆盖（undefined = 使用 config DB 值，不影响实盘）
   stop_loss_pct:              undefined as number | undefined,
   atr_stop_multiplier:        undefined as number | undefined,
@@ -215,261 +256,6 @@ function loadStored<T>(key: string, fallback: T): T {
     const s = localStorage.getItem(key)
     return s ? JSON.parse(s) : fallback
   } catch { return fallback }
-}
-
-// ── VIX 恐慌回测 ─────────────────────────────────────────────
-function VixBacktest() {
-  const [threshold, setThreshold] = useState(30)
-  const [start, setStart] = useState('2010-01-01')
-  const [end, setEnd] = useState('')
-  const [symbol, setSymbol] = useState('SPY')
-  const [mode, setMode] = useState<'spike' | 'peak'>('spike')
-  const [viewMode, setViewMode] = useState<'win_rate' | 'avg_return'>('win_rate')
-  const [enabled, setEnabled] = useState(false)
-
-  const { data, isFetching, refetch } = useQuery({
-    queryKey: ['vix-analysis', threshold, start, end, symbol, mode],
-    queryFn: () => getVixAnalysis({ threshold, start, end: end || undefined, symbol, mode }),
-    enabled,
-    staleTime: 300_000,
-  })
-
-  const heatmap = data?.heatmap
-  const horizons: number[] = heatmap?.horizons ?? []
-  const buckets: string[] = heatmap?.buckets ?? []
-  const matrix: (number | null)[][] = viewMode === 'win_rate' ? (heatmap?.win_rate ?? []) : (heatmap?.avg_return ?? [])
-  const countMatrix: number[][] = heatmap?.count ?? []
-
-  // ECharts 热力图 option
-  const heatmapOption = heatmap ? (() => {
-    const heatData: [number, number, number | null][] = []
-    matrix.forEach((row, bi) => {
-      row.forEach((val, hi) => { heatData.push([hi, bi, val]) })
-    })
-    const isWin = viewMode === 'win_rate'
-    return {
-      backgroundColor: 'transparent',
-      tooltip: {
-        formatter: (p: any) => {
-          const [hi, bi, val] = p.data
-          const cnt = countMatrix[bi]?.[hi] ?? 0
-          const label = isWin ? `胜率 ${val?.toFixed(1)}%` : `均收益 ${val?.toFixed(2)}%`
-          return `VIX ${buckets[bi]} / 持有 ${horizons[hi]}天<br/>${label}<br/>样本数 ${cnt}`
-        },
-      },
-      grid: { top: 30, bottom: 60, left: 70, right: 20 },
-      xAxis: {
-        type: 'category',
-        data: horizons.map(h => `${h}d`),
-        axisLabel: { color: '#94a3b8' },
-        axisLine: { lineStyle: { color: '#475569' } },
-      },
-      yAxis: {
-        type: 'category',
-        data: buckets,
-        axisLabel: { color: '#94a3b8' },
-        axisLine: { lineStyle: { color: '#475569' } },
-      },
-      visualMap: {
-        min: isWin ? 40 : -5,
-        max: isWin ? 90 : 10,
-        calculable: true,
-        orient: 'horizontal',
-        left: 'center',
-        bottom: 0,
-        inRange: { color: isWin ? ['#ef4444','#fbbf24','#22c55e'] : ['#ef4444','#fbbf24','#22c55e'] },
-        textStyle: { color: '#94a3b8' },
-      },
-      series: [{
-        type: 'heatmap',
-        data: heatData,
-        label: {
-          show: true,
-          formatter: (p: any) => p.data[2] != null
-            ? (isWin ? `${p.data[2].toFixed(0)}%` : `${p.data[2].toFixed(1)}%`)
-            : '-',
-          color: '#fff',
-          fontWeight: 'bold',
-          fontSize: 12,
-          textBorderColor: '#0f172a',
-          textBorderWidth: 2,
-        },
-        emphasis: { itemStyle: { shadowBlur: 10, shadowColor: 'rgba(0,0,0,0.5)' } },
-      }],
-    }
-  })() : null
-
-  // VIX 历史走势图
-  const vixChartOption = data?.vix_series ? (() => {
-    const signalSet = new Set(data.signal_dates ?? [])
-    const dates = data.vix_series.map((d: any) => d.date)
-    const vals = data.vix_series.map((d: any) => d.vix)
-    const signalPoints = data.vix_series
-      .filter((d: any) => signalSet.has(d.date))
-      .map((d: any) => ({ name: d.date, coord: [d.date, d.vix] }))
-    return {
-      backgroundColor: 'transparent',
-      tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
-      grid: { top: 20, bottom: 40, left: 50, right: 20 },
-      xAxis: { type: 'category', data: dates, axisLabel: { color: '#94a3b8', fontSize: 10 }, axisLine: { lineStyle: { color: '#475569' } } },
-      yAxis: { type: 'value', axisLabel: { color: '#94a3b8' }, splitLine: { lineStyle: { color: '#334155' } } },
-      series: [
-        {
-          type: 'line', data: vals, name: 'VIX', lineStyle: { color: '#f59e0b', width: 1.5 },
-          areaStyle: { color: 'rgba(245,158,11,0.1)' }, symbol: 'none',
-          markLine: {
-            silent: true, symbol: 'none',
-            data: [{ yAxis: threshold, lineStyle: { color: '#ef4444', type: 'dashed', width: 1.5 }, label: { formatter: `VIX ${threshold}`, color: '#ef4444' } }],
-          },
-          markPoint: {
-            symbol: 'circle', symbolSize: 5,
-            itemStyle: { color: '#ef4444' },
-            data: signalPoints.slice(-200),
-          },
-        },
-      ],
-    }
-  })() : null
-
-  return (
-    <div className="space-y-4">
-      {/* 配置栏 */}
-      <div className="bg-slate-800 rounded-lg border border-slate-700 p-4">
-        <div className="flex flex-wrap gap-4 items-end">
-          <div>
-            <div className="text-xs text-slate-400 mb-1">触发阈值</div>
-            <select value={threshold} onChange={e => setThreshold(+e.target.value)}
-              className="bg-slate-900 border border-slate-600 rounded px-2 py-1.5 text-sm text-white">
-              {[20, 25, 30, 35, 40].map(v => <option key={v} value={v}>VIX &gt; {v}</option>)}
-            </select>
-          </div>
-          <div>
-            <div className="text-xs text-slate-400 mb-1">触发模式</div>
-            <select value={mode} onChange={e => setMode(e.target.value as any)}
-              className="bg-slate-900 border border-slate-600 rounded px-2 py-1.5 text-sm text-white">
-              <option value="spike">spike — 当日超阈值</option>
-              <option value="peak">peak — 峰值回落（更准）</option>
-            </select>
-          </div>
-          <div>
-            <div className="text-xs text-slate-400 mb-1">标的</div>
-            <select value={symbol} onChange={e => setSymbol(e.target.value)}
-              className="bg-slate-900 border border-slate-600 rounded px-2 py-1.5 text-sm text-white">
-              {['SPY', 'QQQ', 'IWM', 'DIA'].map(s => <option key={s} value={s}>{s}</option>)}
-            </select>
-          </div>
-          <div>
-            <DatePicker label="起始日期" value={start} onChange={setStart} />
-          </div>
-          <div>
-            <DatePicker label="结束日期" value={end} onChange={setEnd} />
-          </div>
-          <button
-            onClick={() => { setEnabled(true); setTimeout(() => refetch(), 0) }}
-            disabled={isFetching}
-            className="px-4 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-sm rounded font-medium transition-colors"
-          >
-            {isFetching ? '计算中...' : '▶ 分析'}
-          </button>
-        </div>
-
-        {/* 说明 */}
-        <div className="mt-3 text-sm text-slate-400 space-y-1">
-          <div><span className="text-amber-400">spike模式</span>：VIX当日收盘超过阈值即触发，包含所有恐慌日，样本量多</div>
-          <div><span className="text-amber-400">peak模式</span>：VIX超阈值且当日低于昨日（峰值回落），避免接飞刀，买在恐慌缓解时</div>
-        </div>
-      </div>
-
-      {data && (
-        <>
-          {/* 统计摘要 */}
-          <div className="flex gap-3 text-sm">
-            <div className="bg-slate-800 rounded border border-slate-700 px-4 py-2">
-              <span className="text-slate-400">信号次数</span>
-              <span className="ml-2 text-white font-bold">{data.total_events}</span>
-            </div>
-            <div className="bg-slate-800 rounded border border-slate-700 px-4 py-2">
-              <span className="text-slate-400">模式</span>
-              <span className="ml-2 text-amber-400">{data.mode} / VIX&gt;{data.threshold}</span>
-            </div>
-            <div className="bg-slate-800 rounded border border-slate-700 px-4 py-2">
-              <span className="text-slate-400">标的</span>
-              <span className="ml-2 text-white">{data.symbol}</span>
-            </div>
-          </div>
-
-          {/* 热力图 */}
-          <div className="bg-slate-800 rounded-lg border border-slate-700 p-4">
-            <div className="flex items-center gap-3 mb-3">
-              <span className="text-sm font-medium text-white">
-                {viewMode === 'win_rate' ? '胜率热力图（%）' : '平均收益热力图（%）'}
-              </span>
-              <div className="flex gap-1 ml-auto">
-                {(['win_rate', 'avg_return'] as const).map(v => (
-                  <button key={v} onClick={() => setViewMode(v)}
-                    className={`px-3 py-1 text-xs rounded transition-colors ${viewMode === v ? 'bg-amber-600 text-white' : 'bg-slate-700 text-slate-400 hover:text-white'}`}>
-                    {v === 'win_rate' ? '胜率' : '均收益'}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="text-xs text-slate-500 mb-2">行 = VIX区间 / 列 = 买入后持有天数 / 格子内 = {viewMode === 'win_rate' ? '上涨概率' : '平均收益率'}</div>
-            {heatmapOption && <ReactECharts option={heatmapOption} style={{ height: 280 }} />}
-          </div>
-
-          {/* VIX走势图 */}
-          <div className="bg-slate-800 rounded-lg border border-slate-700 p-4">
-            <div className="text-sm font-medium text-white mb-3">
-              VIX历史走势 <span className="text-xs text-slate-400 ml-1">红点 = 触发信号日</span>
-            </div>
-            {vixChartOption && <ReactECharts option={vixChartOption} style={{ height: 200 }} />}
-          </div>
-
-          {/* 历史事件表 */}
-          <div className="bg-slate-800 rounded-lg border border-slate-700 p-4">
-            <div className="text-sm font-medium text-white mb-3">
-              历史触发事件（最近{Math.min(data.events?.length ?? 0, 300)}条）
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="text-slate-400 border-b border-slate-700">
-                    <th className="text-left py-2 pr-4">日期</th>
-                    <th className="text-right pr-4">VIX</th>
-                    {horizons.map(h => <th key={h} className="text-right pr-3">{h}d</th>)}
-                  </tr>
-                </thead>
-                <tbody>
-                  {(data.events ?? []).map((ev: any) => (
-                    <tr key={ev.date} className="border-b border-slate-700/50 hover:bg-slate-700/30">
-                      <td className="py-1.5 pr-4 text-slate-300">{ev.date}</td>
-                      <td className={`text-right pr-4 font-mono font-medium ${ev.vix >= 40 ? 'text-red-400' : ev.vix >= 30 ? 'text-amber-400' : 'text-slate-300'}`}>
-                        {ev.vix}
-                      </td>
-                      {horizons.map(h => {
-                        const v = ev[`ret_${h}d`]
-                        return (
-                          <td key={h} className={`text-right pr-3 font-mono ${v == null ? 'text-slate-600' : v >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                            {v != null ? `${v > 0 ? '+' : ''}${v.toFixed(1)}%` : '—'}
-                          </td>
-                        )
-                      })}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </>
-      )}
-
-      {!data && !isFetching && (
-        <div className="bg-slate-800 rounded-lg border border-slate-700 p-10 text-center text-slate-500">
-          设置参数后点击「分析」，查看VIX恐慌指数触发后的历史胜率
-        </div>
-      )}
-    </div>
-  )
 }
 
 // ── Walk-Forward 验证 ─────────────────────────────────────────
@@ -510,22 +296,35 @@ function WalkForwardTab() {
     <div className="space-y-4">
       {/* 配置 */}
       <div className="bg-slate-800 rounded-lg border border-slate-700 p-4">
-        <div className="text-sm font-medium text-slate-300 mb-1">Walk-Forward 参数</div>
-        <div className="text-xs text-slate-500 mb-4">
-          固定策略参数，滚动验证样本外（OOS）表现。IS-OOS Sharpe 差距 &lt; 0.5 说明策略泛化性良好。
+        <div className="flex items-center gap-2 mb-4">
+          <div className="text-sm font-medium text-slate-300">Walk-Forward 滚动样本外验证</div>
+          <HoverTip
+            title="Walk-Forward 验证原理"
+            body="固定策略参数，将历史划分为多个连续的「样本内训练窗口（IS）+ 样本外测试窗口（OOS）」滚动回测，用于检验策略是否存在过拟合。通常 IS-OOS Sharpe 差距 < 0.5 说明泛化性良好。"
+          >
+            <span className="inline-flex items-center cursor-help"><TipHintIcon /></span>
+          </HoverTip>
         </div>
         {/* 所有参数一行 */}
         <div className="flex flex-wrap items-end gap-4">
           <DatePicker label="起始日期" value={totalStart} onChange={setTotalStart} />
           <DatePicker label="结束日期（空=今天）" value={totalEnd} onChange={setTotalEnd} />
           <div>
-            <label className="block text-xs text-slate-400 mb-1">训练窗口（月）</label>
+            <HoverTip title="训练窗口（IS，月）" body="每个滚动周期中作为样本内对照回测的月数，用于与随后的样本外测试窗口对比 Sharpe 衰减幅度。">
+              <label className="inline-flex items-center text-xs text-slate-400 mb-1 cursor-help">
+                训练窗口（月）<TipHintIcon />
+              </label>
+            </HoverTip>
             <input type="number" min={6} max={60} value={trainMonths}
               onChange={e => setTrainMonths(+e.target.value)}
               className="w-16 bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500" />
           </div>
           <div>
-            <label className="block text-xs text-slate-400 mb-1">测试窗口（月）</label>
+            <HoverTip title="测试窗口（OOS，月）" body="紧跟在训练窗口之后的样本外验证月数，也是每次滚动向前推进的步长。">
+              <label className="inline-flex items-center text-xs text-slate-400 mb-1 cursor-help">
+                测试窗口（月）<TipHintIcon />
+              </label>
+            </HoverTip>
             <input type="number" min={3} max={24} value={testMonths}
               onChange={e => setTestMonths(+e.target.value)}
               className="w-16 bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500" />
@@ -588,6 +387,7 @@ function WalkForwardTab() {
               label="IS-OOS 差距"
               value={summary.is_oos_gap != null ? (summary.is_oos_gap >= 0 ? '+' : '') + summary.is_oos_gap.toFixed(3) : '-'}
               color={summary.is_oos_gap <= 0.5 ? 'text-green-400' : summary.is_oos_gap <= 1.0 ? 'text-yellow-400' : 'text-red-400'}
+              tip="平均样本内 Sharpe 减去样本外 Sharpe，差距 < 0.5 说明策略泛化稳定，不易过拟合。"
             />
             <SummaryCard
               label="平均 OOS 收益"
@@ -787,7 +587,12 @@ function StopLossParamsPanel({ params, setParams, cfg }: { params: any; setParam
         <div className="px-3 pb-3 pt-2 bg-slate-800/50 grid grid-cols-2 md:grid-cols-3 gap-x-4 gap-y-2.5">
           {STOP_PARAM_DEFS.map(def => (
             <div key={def.key} className="flex items-center justify-between gap-2 min-w-0">
-              <span className="text-xs text-slate-400 truncate">{def.label}</span>
+              <HoverTip title={def.label} body={STOP_TIPS[def.key] || def.label} align="left">
+                <span className="inline-flex items-center text-xs text-slate-400 truncate cursor-help">
+                  {def.label}
+                  <TipHintIcon />
+                </span>
+              </HoverTip>
               {renderField(def)}
             </div>
           ))}
@@ -800,7 +605,7 @@ function StopLossParamsPanel({ params, setParams, cfg }: { params: any; setParam
 export default function Backtest() {
   const [params, setParams] = useState(() => loadStored('bt_params', DEFAULT_PARAMS))
   const [activeTask, setActiveTask] = useState<string | null>(null)
-  const [tab, setTab] = useState<'config' | 'history' | 'vix' | 'walkforward'>('config')
+  const [tab, setTab] = useState<'config' | 'history' | 'walkforward'>('config')
   const [selectedFactors, setSelectedFactors] = useState<string[]>(() => loadStored('bt_factors', []))
   const [comboSaveName, setComboSaveName] = useState('')
   const [showComboSave, setShowComboSave] = useState(false)
@@ -878,18 +683,14 @@ export default function Backtest() {
       period: params.useCustomDate ? undefined : params.period,
       start: params.useCustomDate ? params.start : undefined,
       end: params.useCustomDate ? params.end : undefined,
-      universe: params.strategy === 'momentum5d' ? 'ai' : params.universe,
+      universe: params.universe,
       top_n: params.top_n,
       min_cap_b: params.min_cap_b,
       max_cap_b: params.max_cap_b,
       deny_industries: params.deny_industries.length ? params.deny_industries : undefined,
-      factors: params.strategy === 'rs_momentum' && selectedFactors.length > 0 ? selectedFactors : undefined,
-      // 池模式仅对 rs_momentum 纯策略生效（factor 组合/momentum5d 不走 PoolPolicy）
-      pool_mode: params.strategy === 'rs_momentum' && selectedFactors.length === 0 ? params.pool_mode : undefined,
-      strategy: params.strategy,
-      hard_stop: params.hard_stop,
-      pos_pct: params.pos_pct,
-      ema_stop: params.ema_stop,
+      factors: selectedFactors.length > 0 ? selectedFactors : undefined,
+      pool_mode: 'strict',
+      strategy: 'rs_momentum',
       // 止损参数覆盖（undefined 值不传，后端使用 config）
       stop_loss_pct:              params.stop_loss_pct,
       atr_stop_multiplier:        params.atr_stop_multiplier,
@@ -921,8 +722,9 @@ export default function Backtest() {
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center gap-2">
         <h1 className="text-lg font-semibold text-white">策略回测</h1>
+        <PageRuleTip title="美股策略回测规则" items={US_BT_RULES} />
       </div>
 
       {/* Tab 导航 */}
@@ -931,7 +733,6 @@ export default function Backtest() {
           { key: 'config',       label: '回测配置' },
           { key: 'walkforward',  label: 'Walk-Forward 验证' },
           { key: 'history',      label: '历史记录' },
-          { key: 'vix',          label: 'VIX恐慌策略' },
         ].map(t => (
           <button key={t.key}
             onClick={() => { setTab(t.key as any); if (t.key === 'history') refetchHistory() }}
@@ -943,35 +744,17 @@ export default function Backtest() {
 
       {/* ── 回测配置 Tab ─────────────────────────────────────── */}
       {tab === 'config' && <div className="bg-slate-800 rounded-lg border border-slate-700 p-4">
-        <div className="text-sm font-medium text-slate-300 mb-4">回测参数</div>
-
-        {/* 策略选择器 */}
-        <div className="flex gap-2 mb-4">
-          {([
-            { key: 'rs_momentum', label: 'RS动量（主策略）', sub: '63日RS · 突破 · 量能 · SP500+NDX' },
-            { key: 'momentum5d',  label: '5日动量 · AI专属',  sub: '5日RS vs SPY · RS转负即出 · AI产业链' },
-          ] as const).map(s => (
-            <button
-              key={s.key}
-              onClick={() => setParams(p => ({ ...p, strategy: s.key }))}
-              className={`flex-1 px-4 py-2.5 rounded-lg border text-left transition-colors ${
-                params.strategy === s.key
-                  ? 'border-blue-500 bg-blue-900/30 text-white'
-                  : 'border-slate-600 bg-slate-700/30 text-slate-400 hover:border-slate-400'
-              }`}
-            >
-              <div className="text-sm font-medium">{s.label}</div>
-              <div className="text-xs text-slate-500 mt-0.5">{s.sub}</div>
-            </button>
-          ))}
-        </div>
+        <div className="text-sm font-medium text-slate-300 mb-4">回测参数 · RS 动量（客观严格单路）</div>
 
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
           {/* Top N / 最大仓位数 */}
           <div>
-            <label className="block text-xs text-slate-400 mb-1">
-              {params.strategy === 'momentum5d' ? '最大持仓数' : 'Top N（最大持仓候选）'}
-            </label>
+            <HoverTip title="Top N（最大持仓候选）" body="每日收盘后按 RS 综合得分筛选排名前 N 位的候选股，同时受系统最大持仓数与大盘 MSS 仓位上限约束。">
+              <label className="inline-flex items-center text-xs text-slate-400 mb-1 cursor-help">
+                Top N（最大持仓候选）
+                <TipHintIcon />
+              </label>
+            </HoverTip>
             <input
               type="number" min={1} max={50}
               className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500"
@@ -979,55 +762,6 @@ export default function Backtest() {
               onChange={e => setParams(p => ({ ...p, top_n: +e.target.value }))}
             />
           </div>
-
-          {/* 池模式：仅 rs_momentum 纯策略（未选 factor 组合）时可选 */}
-          {params.strategy === 'rs_momentum' && selectedFactors.length === 0 && (
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">
-                池模式
-                <span className="text-slate-500 ml-1" title="strict：纯严格单路，无 AI 特殊待遇，历史可比。ai：复刻实盘——AI 优先池走宽松扫描 + 绝对置顶 + 行业去重豁免 + 非 AI 票配额，收益高但更集中、回撤更深。">ⓘ</span>
-              </label>
-              <select
-                className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500"
-                value={params.pool_mode}
-                onChange={e => setParams(p => ({ ...p, pool_mode: e.target.value as 'strict' | 'ai' }))}
-              >
-                <option value="strict">strict · 纯严格单路（历史可比）</option>
-                <option value="ai">ai · 复刻实盘（AI优先池）</option>
-              </select>
-            </div>
-          )}
-
-          {/* 5日动量专属：硬止损 + 每仓比例 */}
-          {params.strategy === 'momentum5d' && (<>
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">硬止损（如 -0.08）</label>
-              <input
-                type="number" step={0.01} min={-0.5} max={-0.01}
-                className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500"
-                value={params.hard_stop}
-                onChange={e => setParams(p => ({ ...p, hard_stop: +e.target.value }))}
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">每仓比例（如 0.22）</label>
-              <input
-                type="number" step={0.01} min={0.05} max={0.5}
-                className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500"
-                value={params.pos_pct}
-                onChange={e => setParams(p => ({ ...p, pos_pct: +e.target.value }))}
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">EMA破位止损（天，0=禁用）</label>
-              <input
-                type="number" step={1} min={0} max={50}
-                className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500"
-                value={params.ema_stop}
-                onChange={e => setParams(p => ({ ...p, ema_stop: +e.target.value }))}
-              />
-            </div>
-          </>)}
 
           {/* 最小市值 */}
           <div>
@@ -1094,23 +828,9 @@ export default function Backtest() {
         </div>
 
         {/* 止损与出场参数（RS动量策略，折叠，独立于实盘 config）*/}
-        {params.strategy === 'rs_momentum' && (
         <StopLossParamsPanel params={params} setParams={setParams} cfg={cfg} />
-        )}
 
-        {/* 5日动量策略提示（不需要因子选择）*/}
-        {params.strategy === 'momentum5d' && (
-          <div className="mt-4 px-3 py-2.5 rounded border border-blue-700/40 bg-blue-900/15 text-xs text-slate-300 flex items-start gap-2">
-            <span className="text-blue-400 mt-0.5">ℹ</span>
-            <div>
-              <span className="text-slate-200 font-medium">5日动量策略不读因子注册表</span>
-              <span className="text-slate-500"> — 入场固定为 5日RS &gt; 0 排名，出场为 RS 转负 / EMA 破位 / 硬止损，因子面板已隐藏。</span>
-            </div>
-          </div>
-        )}
-
-        {/* 因子组合（仅 RS动量策略需要）*/}
-        {params.strategy === 'rs_momentum' && (
+        {/* 因子组合 */}
         <div className="mt-4">
           {/* 工具栏：组合选择 + 保存 */}
           <div className="flex items-center gap-2 mb-2">
@@ -1231,7 +951,6 @@ export default function Backtest() {
             ))}
           </div>
         </div>
-        )}
 
         <div className="mt-4 flex gap-3">
           <button
@@ -1304,9 +1023,6 @@ export default function Backtest() {
 
       {/* ── Walk-Forward 验证 Tab ────────────────────────── */}
       {tab === 'walkforward' && <WalkForwardTab />}
-
-      {/* ── VIX 恐慌回测 Tab ──────────────────────────────── */}
-      {tab === 'vix' && <VixBacktest />}
     </div>
   )
 }

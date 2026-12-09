@@ -8,14 +8,14 @@
   4. 更新时效    最新数据 vs SPY 最新日期 (gap > 4d)
   5. 成交量异常  单日成交量 > 10x 近 20 日中位数 (可能拆股)
   6. pkl 缓存陈旧  earnings/insider/stock_info 超 TTL 未刷新
-  7. 关键资产存在性  SPY / ^VIX / 行业 ETF / 杠杆 ETF 必须存在
+  7. 关键资产存在性  SPY / QQQ / IWM / ^VIX / 行业 ETF 必须存在
 
 用法：
   uv run python -m tools.data_health                        # 仅扫描，输出报告
   uv run python -m tools.data_health --fix                  # 扫描 + 自动修复
   uv run python -m tools.data_health --fix --use-ibkr       # 修复时用 IBKR 兜底
   uv run python -m tools.data_health --critical-only        # 只检查关键资产
-  uv run python -m tools.data_health --scope etf            # etf | leveraged | sp500 | full
+  uv run python -m tools.data_health --scope etf            # etf | sp500 | full
   uv run python -m tools.data_health --symbols NVDA QQQ     # 只检查指定标的
 """
 from __future__ import annotations
@@ -44,10 +44,9 @@ DATA_DIR   = ROOT / 'data' / 'stocks'
 LOGS_DIR   = ROOT / 'logs'
 REPORT_DIR = ROOT / 'data'
 
-# ── 关键资产清单 ──────────────────────────────────────────────
+# ── 关键资产清单（宽基指数与行业 ETF，不含杠杆 ETF）─────────
 CRITICAL_ASSETS = ['SPY', 'QQQ', 'IWM', '^VIX']
 SECTOR_ETFS     = ['XLB', 'XLC', 'XLE', 'XLF', 'XLI', 'XLK', 'XLP', 'XLRE', 'XLU', 'XLV', 'XLY']
-LEVERAGED_ETFS  = ['NVDL', 'TSLL', 'MUU', 'MULL', 'AAPU', 'SSO', 'QLD', 'SQQQ', 'TQQQ', 'SOXL']
 
 # ── pkl 缓存路径与 TTL ────────────────────────────────────────
 PKL_CACHES = [
@@ -114,6 +113,18 @@ def _check_one_history_and_price(sym: str) -> list[HealthIssue]:
             symbol=sym, severity='warning', category='history_gap',
             message='缓存文件为空',
         )]
+
+    from core.data_store import DataStore
+    bad_rows = DataStore._invalid_rows(cached)
+    extreme_moves = DataStore._extreme_moves(cached, max_ratio=1.75)
+    for category, mask in (('invalid_ohlcv', bad_rows), ('price_discontinuity', extreme_moves)):
+        if mask.any():
+            out.append(HealthIssue(
+                symbol=sym, severity='warning', category=category,
+                message=f'发现 {int(mask.sum())} 个异常交易日，需用独立行情复核',
+                details={'dates': cached.index[mask].strftime('%Y-%m-%d').tolist()},
+                fixable=False,
+            ))
 
     cached_start = cached.index[0].date()
 
@@ -219,38 +230,44 @@ def check_data_holes(symbols: list[str], spy_dates: set | None = None) -> list[H
     return issues
 
 
-def check_staleness(symbols: list[str], ref_date: date | None = None) -> list[HealthIssue]:
-    """维度 4：最新数据 vs 参考基准（SPY 最新日）"""
+def check_staleness(symbols: list[str], ref_date: date | None = None, max_lag_trading_days: int = 1) -> list[HealthIssue]:
+    """维度 4：最新数据 vs 美股最近已收盘交易日（防止停服时 SPY 一起落后而漏检）"""
+    from core.market_calendar import count_us_trading_days_between, last_closed_us_trading_day
+
     issues = []
+    closed_ref = last_closed_us_trading_day()
     if ref_date is None:
         spy_path = DATA_DIR / 'SPY.parquet'
+        spy_latest = None
         if spy_path.exists():
-            spy_df = pd.read_parquet(spy_path)
-            ref_date = spy_df.index[-1].date() if not spy_df.empty else date.today()
-        else:
-            ref_date = date.today()
-
-    stale_limit = ref_date - timedelta(days=STALE_DAYS)
+            try:
+                spy_df = pd.read_parquet(spy_path, columns=['close'])
+                spy_latest = spy_df.index[-1].date() if not spy_df.empty else None
+            except Exception:
+                spy_latest = None
+        # 始终不低于美股最近已收盘交易日，避免服务关闭多日导致 SPY 同步落后而失明
+        ref_date = max(spy_latest, closed_ref) if spy_latest is not None else closed_ref
 
     for sym in symbols:
         path = DATA_DIR / f'{sym}.parquet'
         if not path.exists():
             continue
         try:
-            df = pd.read_parquet(path)
+            df = pd.read_parquet(path, columns=['close'])
         except Exception:
             continue
         if df.empty:
             continue
 
         latest = df.index[-1].date()
-        if latest < stale_limit:
+        lag_td = count_us_trading_days_between(latest, ref_date)
+        if lag_td >= max_lag_trading_days:
             gap = (ref_date - latest).days
             sev = 'critical' if sym in CRITICAL_ASSETS else 'warning'
             issues.append(HealthIssue(
                 symbol=sym, severity=sev, category='stale',
-                message=f'数据过期 {gap} 天（最新 {latest}，参考基准 {ref_date}）',
-                details={'latest_date': str(latest), 'ref_date': str(ref_date), 'gap_days': gap},
+                message=f'数据落后 {lag_td} 个交易日（最新 {latest}，目标 {ref_date}）',
+                details={'latest_date': str(latest), 'ref_date': str(ref_date), 'gap_days': gap, 'lag_trading_days': lag_td},
             ))
 
     return issues
@@ -324,21 +341,31 @@ def check_pkl_caches() -> list[HealthIssue]:
 # 修复函数
 # ═══════════════════════════════════════════════════════════
 
-def _fix_with_yfinance(sym: str) -> bool:
-    """用 yfinance 全量重建 parquet，返回是否成功。"""
+def _fix_with_yfinance(sym: str, *, fill_internal_gap: bool = False) -> bool:
+    """全量重建前校验 OHLCV、日期覆盖、未收盘截断和缓存版本。"""
+    from core.data_store import DataStore
+
+    path = DATA_DIR / f'{sym}.parquet'
     try:
-        hist = yf.Ticker(sym).history(start=YF_HISTORY_START, auto_adjust=True)
-        if hist.empty:
+        previous = path.stat() if path.exists() else None
+        old = pd.read_parquet(path) if previous is not None else pd.DataFrame()
+        start = min(YF_HISTORY_START, old.index.min().date().isoformat()) if len(old) else YF_HISTORY_START
+        cap_end = DataStore._cap_end()
+        end_exclusive = (date.fromisoformat(cap_end) + timedelta(days=1)).isoformat()
+        hist = yf.Ticker(sym).history(start=start, end=end_exclusive, auto_adjust=True)
+        fresh = DataStore._extract(hist, sym, 1)
+        if fresh is not None:
+            fresh = fresh[fresh.index <= pd.Timestamp(cap_end)]
+        if fresh is None or not DataStore._valid_history(fresh):
             return False
-        if hist.index.tz is not None:
-            hist.index = hist.index.tz_localize(None)
-        hist.columns = [c.lower() for c in hist.columns]
-        cols = [c for c in ['open', 'high', 'low', 'close', 'volume'] if c in hist.columns]
-        df = hist[cols].dropna()
-        df.index.name = 'date'
+        if len(old) and not old.index.difference(fresh.index).empty:
+            return False
+        if fill_internal_gap:
+            inside = fresh.loc[old.index.min():old.index.max()]
+            if inside.index.difference(old.index).empty:
+                return False
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        df.to_parquet(DATA_DIR / f'{sym}.parquet')
-        return True
+        return DataStore._write_history(path, fresh, previous)
     except Exception as e:
         _logger.warning(f'[DataHealth] yfinance 修复 {sym} 失败: {e}')
         return False
@@ -347,16 +374,23 @@ def _fix_with_yfinance(sym: str) -> bool:
 def _fix_with_ibkr(sym: str) -> bool:
     """用 IBKRDataStore 修复，返回是否成功（需 IB Gateway 运行）。"""
     try:
+        from core.data_store import DataStore
         from core.ibkr_data_store import IBKRDataStore
+
+        path = DATA_DIR / f'{sym}.parquet'
+        previous = path.stat() if path.exists() else None
+        old = pd.read_parquet(path) if previous is not None else pd.DataFrame()
         ibkr = IBKRDataStore()
         ibkr.connect()
-        df = ibkr.fetch_df(sym)
-        ibkr.disconnect()
-        if df is None or df.empty:
+        try:
+            df = ibkr.fetch_df(sym)
+        finally:
+            ibkr.disconnect()
+        if df is None or not DataStore._valid_history(df):
             return False
-        df.index.name = 'date'
-        df.to_parquet(DATA_DIR / f'{sym}.parquet')
-        return True
+        if len(old) and not old.index.difference(df.index).empty:
+            return False
+        return DataStore._write_history(path, df, previous)
     except Exception as e:
         _logger.warning(f'[DataHealth] IBKR 修复 {sym} 失败: {e}')
         return False
@@ -387,13 +421,8 @@ def auto_repair(issues: list[HealthIssue], use_ibkr: bool = False, workers: int 
     # 2. 数据空洞（DataStore 增量更新，串行避免并发改 parquet）
     for issue in fixable:
         if issue.category == 'data_hole':
-            try:
-                from core.data_store import DataStore
-                store = DataStore()
-                store.update([issue.symbol], start=YF_HISTORY_START)
-                issue.auto_fixed = True
-            except Exception:
-                issue.auto_fixed = False
+            if _fix_with_yfinance(issue.symbol, fill_internal_gap=True):
+                issue.auto_fixed = not check_data_holes([issue.symbol])
 
     # 3. yfinance 全量重建（最耗时，并发执行）
     yf_repairs = [i for i in fixable
@@ -448,18 +477,16 @@ def auto_repair(issues: list[HealthIssue], use_ibkr: bool = False, workers: int 
 
 def _resolve_scope(scope: str, critical_only: bool, extra_symbols: list[str]) -> list[str]:
     if critical_only:
-        return list(dict.fromkeys(CRITICAL_ASSETS + SECTOR_ETFS + LEVERAGED_ETFS))
+        return list(dict.fromkeys(CRITICAL_ASSETS + SECTOR_ETFS))
     if extra_symbols:
         return [s.upper() for s in extra_symbols]
 
-    base = list(dict.fromkeys(CRITICAL_ASSETS + SECTOR_ETFS + LEVERAGED_ETFS))
+    base = list(dict.fromkeys(CRITICAL_ASSETS + SECTOR_ETFS))
     if scope in ('full', 'sp500', 'all'):
         parquet_syms = sorted(p.stem for p in DATA_DIR.glob('*.parquet'))
         return list(dict.fromkeys(base + parquet_syms))
     if scope == 'etf':
         return list(dict.fromkeys(CRITICAL_ASSETS + SECTOR_ETFS))
-    if scope == 'leveraged':
-        return LEVERAGED_ETFS
     return base
 
 
@@ -525,10 +552,10 @@ def main():
     parser = argparse.ArgumentParser(description='数据健康检查 + 自动修复')
     parser.add_argument('--fix',          action='store_true', help='自动修复发现的问题')
     parser.add_argument('--use-ibkr',     action='store_true', help='修复时用 IBKR 作为 yfinance 的备用数据源')
-    parser.add_argument('--critical-only',action='store_true', help='只检查关键资产（SPY/VIX/行业ETF/杠杆ETF）')
+    parser.add_argument('--critical-only',action='store_true', help='只检查关键资产（SPY/QQQ/IWM/VIX/行业ETF）')
     parser.add_argument('--scope',        default='full',
-                        choices=['full', 'etf', 'leveraged', 'sp500'],
-                        help='检查范围：full=全库 etf=仅ETF leveraged=仅杠杆ETF sp500=S&P500')
+                        choices=['full', 'etf', 'sp500'],
+                        help='检查范围：full=全库 etf=仅指数与行业ETF sp500=S&P500')
     parser.add_argument('--symbols',      nargs='+', help='只检查指定标的')
     parser.add_argument('--no-holes',     action='store_true', help='跳过数据空洞检查（较慢）')
     parser.add_argument('--no-volume',    action='store_true', help='跳过成交量异常检查')
@@ -541,15 +568,20 @@ def main():
 
     # 维度 7：关键资产存在性（最优先）
     print('  检查关键资产存在性...')
-    all_key = list(dict.fromkeys(CRITICAL_ASSETS + SECTOR_ETFS + LEVERAGED_ETFS))
+    all_key = list(dict.fromkeys(CRITICAL_ASSETS + SECTOR_ETFS))
     issues += check_existence(all_key)
 
-    # 若有缺失，且 fix 模式，先修关键资产再继续检查
+    # 若有缺失或 SPY 落后，且 fix 模式，先修关键资产并确保 SPY 追平最近收盘日再做全库检查
     if args.fix:
         missing_issues = [i for i in issues if i.category == 'missing']
         if missing_issues:
             print(f'  修复 {len(missing_issues)} 个缺失的关键资产...')
             auto_repair(missing_issues, use_ibkr=args.use_ibkr)
+        spy_stale = check_staleness(['SPY'])
+        if spy_stale:
+            print('  基准 SPY 落后于最近已收盘交易日，先更新基准 SPY...')
+            from core.data_store import DataStore
+            DataStore(DATA_DIR.parent).update(['SPY'], start=YF_HISTORY_START, end=None, backfill_history=False)
 
     # 维度 1+2：历史缺失 + 价格偏移
     print(f'  检查历史完整性和价格一致性（{len(symbols)} 只）...')
@@ -588,6 +620,11 @@ def main():
             print(f'\n── 开始修复 {len(fixable)} 个问题 ──────────────────────────')
             auto_repair(fixable, use_ibkr=args.use_ibkr)
             print_report(issues, fixed=True)
+            try:
+                from web.services import factor_svc
+                factor_svc.invalidate_cache()
+            except Exception:
+                pass
 
     save_report(issues, fix_mode=args.fix)
 

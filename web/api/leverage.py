@@ -1,4 +1,4 @@
-"""韩国 / 美国杠杆压力监控 API。"""
+"""美股杠杆压力监控 API。"""
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query

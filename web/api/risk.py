@@ -17,8 +17,17 @@ def thermometer(force: bool = Query(False)):
 
 @router.get('/dashboard')
 def dashboard(force: bool = Query(False)):
-    """统一风险驾驶舱：市场、组合与杠杆三层风险及来源化行动建议。"""
+    """统一风险驾驶舱：市场、组合与杠杆三层风险、市场情绪及来源化行动建议。"""
     try:
         return risk_svc.get_dashboard(force=force)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get('/fear-greed')
+def fear_greed(force: bool = Query(False)):
+    """CNN 美股 Fear & Greed Index（默认纯本地缓存秒开，force=true 联网刷新）。"""
+    try:
+        return risk_svc.get_fear_greed(force=force)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

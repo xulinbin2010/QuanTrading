@@ -200,15 +200,18 @@ class Database:
     def get_pending_orders(self, trade_date: str) -> list:
         if not self._ensure_conn():
             return []
+        from core.market_calendar import et_day_utc_bounds
+        start_utc, end_utc = et_day_utc_bounds(trade_date)
         self.cursor.execute("""
             SELECT id, symbol, action, order_type, quantity, price, order_id
               FROM orders
-             WHERE DATE(created_at) = ?
+             WHERE created_at >= ?
+               AND created_at < ?
                AND filled_price IS NULL
                AND order_id IS NOT NULL
                AND status NOT IN ('Cancelled', 'ApiCancelled', 'Inactive', 'Expired')
              ORDER BY created_at ASC
-        """, (trade_date,))
+        """, (start_utc, end_utc))
         return self.cursor.fetchall()
 
     def get_stale_orders(self, before_date: str) -> list:
@@ -540,21 +543,39 @@ class Database:
              WHERE id = ?
         """, (now, status, exit_code, log_text, run_id))
 
-    def reap_zombie_runs(self, timeout_minutes: int = 5) -> int:
+    def reap_zombie_runs(
+        self,
+        timeout_minutes: int = 60,
+        exclude_run_ids: set[int] | list[int] | None = None,
+    ) -> int:
         if not self._ensure_conn():
             return 0
-        cutoff = (datetime.now(_CST) - timedelta(minutes=timeout_minutes)).strftime('%Y-%m-%d %H:%M:%S')
         now = _now_cst()
-        log_suffix = f'\n[TIMEOUT] 超过 {timeout_minutes} 分钟未完成，自动标记为失败'
-        self.cursor.execute("""
+        excl = sorted({int(rid) for rid in (exclude_run_ids or [])})
+        excl_sql = ''
+        params: list = [now]
+        if timeout_minutes <= 0:
+            log_suffix = '\n[RECOVERED] 服务重启，清理上次遗留的未完成运行记录'
+            params.append(log_suffix)
+            where_time = ''
+        else:
+            cutoff = (datetime.now(_CST) - timedelta(minutes=timeout_minutes)).strftime('%Y-%m-%d %H:%M:%S')
+            log_suffix = f'\n[TIMEOUT] 超过 {timeout_minutes} 分钟未完成，自动标记为失败'
+            params.append(log_suffix)
+            where_time = ' AND started_at < ?'
+            params.append(cutoff)
+        if excl:
+            placeholders = ','.join('?' for _ in excl)
+            excl_sql = f' AND id NOT IN ({placeholders})'
+            params.extend(excl)
+        self.cursor.execute(f"""
             UPDATE task_runs
                SET finished_at = ?,
                    status      = 'failed',
                    exit_code   = -9,
                    log_text    = COALESCE(log_text, '') || ?
-             WHERE status = 'running'
-               AND started_at < ?
-        """, (now, log_suffix, cutoff))
+             WHERE status = 'running'{where_time}{excl_sql}
+        """, tuple(params))
         return self.cursor.rowcount
 
     def get_task_runs(self, task_id: str = None, limit: int = 50) -> list:
@@ -582,17 +603,34 @@ class Database:
         self.cursor.execute("DELETE FROM task_runs WHERE id = ?", (run_id,))
 
     def delete_old_task_runs(self, days: int = 3, dry_run: bool = False) -> int:
-        """删除 started_at 早于 now-days 的执行记录（保护 running 状态，避免误删在途任务）。
+        """按北京自然日保留最近 days 天的执行记录（days=3 即保留今天/昨天/前天，保护 running 状态）。
         started_at 存为 '%Y-%m-%d %H:%M:%S' 字符串，字典序即时间序，可直接比较。
         返回（将）删除的条数。"""
         if not self._ensure_conn():
             return 0
-        cutoff = (datetime.now(_CST) - timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S')
-        where = "started_at < ? AND status != 'running'"
-        self.cursor.execute(f"SELECT COUNT(*) FROM task_runs WHERE {where}", (cutoff,))
+        if days <= 0:
+            where = "status != 'running'"
+            params: tuple = ()
+        else:
+            # 保留最近 days 个自然日：今天 - (days - 1) 天 00:00:00 之前均视为过期
+            cutoff = (datetime.now(_CST) - timedelta(days=days - 1)).strftime('%Y-%m-%d 00:00:00')
+            where = "started_at < ? AND status != 'running'"
+            params = (cutoff,)
+        self.cursor.execute(f"SELECT COUNT(*) FROM task_runs WHERE {where}", params)
         n = self.cursor.fetchone()[0]
         if not dry_run and n:
-            self.cursor.execute(f"DELETE FROM task_runs WHERE {where}", (cutoff,))
+            self.cursor.execute(f"DELETE FROM task_runs WHERE {where}", params)
+        return n
+
+    def delete_orphan_task_runs(self, dry_run: bool = False) -> int:
+        """清理已下线或已删除任务（不在 scheduled_tasks 中）残留的非 running 执行记录。"""
+        if not self._ensure_conn():
+            return 0
+        where = "task_id NOT IN (SELECT task_id FROM scheduled_tasks) AND status != 'running'"
+        self.cursor.execute(f"SELECT COUNT(*) FROM task_runs WHERE {where}")
+        n = self.cursor.fetchone()[0]
+        if not dry_run and n:
+            self.cursor.execute(f"DELETE FROM task_runs WHERE {where}")
         return n
 
     def get_last_runs_per_task(self) -> dict:

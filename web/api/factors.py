@@ -1,15 +1,22 @@
 """因子看板 API 路由"""
 from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Query
-from web.services import factor_svc
+from pydantic import BaseModel
+from web.services import data_sync_svc, factor_svc
 from core.universe import get_tickers
 
 router = APIRouter(prefix='/api/factors', tags=['factors'])
 
 
+class SyncRequest(BaseModel):
+    universe: str = 'sp500+ndx'
+    refresh_constituents: bool = False
+    force_refresh_recent_days: int = 0
+
+
 @router.get('/universes')
 def universes():
-    return ['sp500+ndx', 'ai', 'sp500', 'nasdaq100', 'russell2000']
+    return ['sp500+ndx+russell2000', 'sp500+ndx', 'ai', 'sp500', 'nasdaq100', 'russell2000']
 
 
 @router.get('/tickers')
@@ -32,21 +39,59 @@ def factor_registry():
 @router.get('/scan')
 def scan(
     universe: str = Query('sp500'),
-    top: int = Query(50, le=600),
+    top: int = Query(100, ge=0, le=3000),
     force: bool = Query(False),
 ):
-    """全股票池因子扫描（缓存 1 小时）"""
+    """全股票池因子扫描（纯本地 Parquet + 交易日版本缓存）"""
     try:
         return factor_svc.scan_factors(universe=universe, top=top, force=force)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.get('/freshness')
+def freshness(universe: str = Query('sp500+ndx')):
+    """纯本地检查股票池行情新鲜度与美股交易时段"""
+    try:
+        return data_sync_svc.get_data_freshness(universe=universe)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post('/sync')
+def start_sync(req: SyncRequest):
+    """启动分批增量补数任务"""
+    try:
+        return data_sync_svc.start_sync(
+            universe=req.universe,
+            refresh_constituents=req.refresh_constituents,
+            force_refresh_recent_days=req.force_refresh_recent_days,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get('/sync/status')
+def sync_status():
+    """查询补数任务进度"""
+    return data_sync_svc.get_sync_status()
+
+
+@router.post('/sync/cancel')
+def cancel_sync():
+    """请求取消当前补数任务"""
+    return data_sync_svc.cancel_sync()
+
+
 @router.get('/stock/{symbol}')
-def stock_detail(symbol: str, days: int = Query(120, le=500)):
+def stock_detail(
+    symbol: str,
+    days: int = Query(120, le=500),
+    years: int | None = Query(None, ge=1, le=2),
+):
     """单股因子详情"""
     try:
-        return factor_svc.get_stock_factors(symbol=symbol.upper(), days=days)
+        return factor_svc.get_stock_factors(symbol=symbol.upper(), days=days, years=years)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -59,15 +104,6 @@ def stock_news(symbol: str):
     try:
         from core.stock_news import get_stock_news
         return get_stock_news(symbol.upper())
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get('/insider')
-def insider(days: int = Query(None), min_value_k: int = Query(None)):
-    """内部人净买入扫描（OpenInsider，带 20 小时缓存）"""
-    try:
-        return factor_svc.get_insider_data(days=days, min_value_k=min_value_k)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

@@ -5,10 +5,10 @@ import unittest
 import pandas as pd
 
 from web.services.leverage_monitor_svc import (
+    PRODUCTS,
     LeveragedProduct,
     _market_aggregate,
     _parse_finra_html,
-    _parse_korea_margin_items,
     _product_row,
     _risk_posture,
     _state_summary,
@@ -181,26 +181,33 @@ class LeverageMonitorServiceTest(unittest.TestCase):
         self.assertEqual(known_leverage_for("ARMG"), 2.0)
         self.assertEqual(known_leverage_for("MU"), 1.0)
 
-    def test_state_uses_personal_market_exposure_weights(self):
+    def test_products_only_contain_us_symbols(self):
+        self.assertTrue(PRODUCTS)
+        for product in PRODUCTS:
+            self.assertEqual(product.market, "US")
+            self.assertFalse(product.symbol.endswith(".KS"))
+
+    def test_state_summarizes_us_trigger_and_crowding(self):
         markets = {
-            "us": {"unwind_score": 20.0, "evidence_coverage": 100.0},
-            "kr": {"unwind_score": 80.0, "evidence_coverage": 80.0},
+            "us": {"unwind_score": 70.0, "evidence_coverage": 100.0},
         }
         funding = {
-            "us": {"available": True, "crowding_score": 70.0},
-            "kr": {"available": True, "crowding_score": 90.0},
+            "us": {"available": True, "crowding_score": 80.0},
         }
         personal = {
             "available": True,
-            "market_weights": {"US": 0.25, "KR": 0.75},
+            "market_weights": {"US": 1.0},
         }
 
         result = _state_summary(markets, funding, personal)
 
-        self.assertEqual(result["trigger_score"], 65.0)
-        self.assertEqual(result["crowding_score"], 85.0)
+        self.assertEqual(result["trigger_score"], 70.0)
+        self.assertEqual(result["crowding_score"], 80.0)
         self.assertEqual(result["state"], "forced_unwind")
-        self.assertEqual(result["trigger_method"], "personal_exposure_weighted")
+        self.assertEqual(result["dominant_market"], "US")
+        self.assertEqual(result["evidence_coverage"], 100.0)
+        self.assertEqual(result["trigger_method"], "us_market")
+        self.assertEqual(result["crowding_method"], "us_funding")
 
     def test_posture_is_guardrail_not_automated_action(self):
         posture = _risk_posture(
@@ -234,21 +241,6 @@ class LeverageMonitorServiceTest(unittest.TestCase):
         self.assertEqual([r["date"] for r in rows], ["2026-05-01", "2026-06-01"])
         self.assertEqual(rows[-1]["debit_usd_m"], 1_502_072)
         self.assertEqual(rows[-1]["margin_credit_usd_m"], 223_412)
-
-    def test_parse_korea_margin_items_accepts_common_official_field_names(self):
-        items = [
-            {"basDt": "20260716", "crdtLoanBal": "21,500", "kospi": "12,000", "kosdaq": "9,500"},
-            {"basDt": "20260717", "crdtLoanBal": "21,750", "kospi": "12,100", "kosdaq": "9,650"},
-        ]
-
-        rows = _parse_korea_margin_items(items)
-
-        self.assertEqual(rows[-1], {
-            "date": "2026-07-17",
-            "credit_krw_100m": 21_750,
-            "kospi_krw_100m": 12_100,
-            "kosdaq_krw_100m": 9_650,
-        })
 
 
 if __name__ == "__main__":

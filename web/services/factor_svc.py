@@ -8,12 +8,11 @@ import time
 import math
 import threading
 import pandas as pd
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import config
 
-# 主线程预加载：ib_insync 在后台线程初始化 asyncio.event_loop 会失败（Py3.12）
-# 这些模块通过 core/__init__.py 链式 import IBConnection → ib_insync
 from core import data_store as _data_store           # noqa: F401
+from core import market_calendar as _market_calendar
 from core import universe as _universe               # noqa: F401
 from core import earnings as _earnings               # noqa: F401
 from strategies import rs_momentum as _rs_momentum   # noqa: F401
@@ -41,6 +40,7 @@ from pathlib import Path
 
 _scan_cache: dict = {}         # key: universe, value: {ts, data}
 _scan_running: dict[str, bool] = {}   # 正在后台扫描的 universe
+_scan_errors: dict[str, str] = {}
 _scan_lock = threading.Lock()
 CACHE_TTL = 3600               # 秒
 _CACHE_DIR = Path(__file__).resolve().parents[2] / 'data'
@@ -51,7 +51,7 @@ def _cache_file(universe: str) -> Path:
 
 
 def _read_file_cache(universe: str) -> dict | None:
-    """读文件缓存 {ts, data}，新鲜则回灌内存。无/损坏/过期 → None。"""
+    """读取最近成功结果（含过期结果），刷新失败时仍可展示。"""
     fp = _cache_file(universe)
     if not fp.exists():
         return None
@@ -60,7 +60,7 @@ def _read_file_cache(universe: str) -> dict | None:
             entry = json.load(f)
     except Exception:
         return None
-    if not isinstance(entry, dict) or (time.time() - entry.get('ts', 0)) >= CACHE_TTL:
+    if not isinstance(entry, dict) or not isinstance(entry.get('data'), dict):
         return None
     _scan_cache[universe] = entry   # 回灌内存，下次走快速路径
     return entry
@@ -75,12 +75,33 @@ def _write_file_cache(universe: str, entry: dict) -> None:
         pass
 
 
+def _current_spy_sig() -> tuple[str | None, int | None]:
+    """返回本地 SPY.parquet 的 (最新日期ISO, mtime_ns)，用于判定本地行情版本是否变化。"""
+    try:
+        spy_path = _data_store.DataStore().stocks_dir / 'SPY.parquet'
+        if not spy_path.exists():
+            return None, None
+        mtime_ns = spy_path.stat().st_mtime_ns
+        last_dt = _data_store.DataStore._peek_last_date(spy_path)
+        return (last_dt.isoformat() if last_dt else None), mtime_ns
+    except Exception:
+        return None, None
+
+
 def _cache_valid(universe: str) -> bool:
     entry = _scan_cache.get(universe)
-    if entry is not None and (time.time() - entry['ts']) < CACHE_TTL:
-        return True
-    # 内存未命中/过期 → 看文件缓存（可能是定时任务刚预热的）
-    return _read_file_cache(universe) is not None
+    if entry is None:
+        entry = _read_file_cache(universe)
+    elif 'spy_sig' not in entry and time.time() - entry.get('ts', 0) >= CACHE_TTL:
+        entry = _read_file_cache(universe) or entry
+    if entry is None:
+        return False
+    data = entry.get('data') or {}
+    if 'universe_count' not in data or len(data.get('rows', [])) < data.get('total', 0):
+        return False
+    if 'spy_sig' in entry:
+        return list(entry['spy_sig']) == list(_current_spy_sig())
+    return time.time() - entry.get('ts', 0) < CACHE_TTL
 
 
 def invalidate_cache(universe: str = None):
@@ -174,80 +195,82 @@ def get_factor_params_from_db(key: str) -> dict:
 
 # ── 公共数据加载 ───────────────────────────────────────────
 
-def _load_price_map(universe: str):
+def _load_price_map(universe: str, auto_update: bool = False):
     """
-    加载股票池价格数据。
+    加载股票池价格数据。默认纯本地读取（零网络请求，秒开），
+    仅当显式传入 auto_update=True 时才触发增量下载。
 
-    返回：(tickers, price_map, spy_close, stock_info)
+    返回：(tickers, price_map, spy_close, stock_info, sources)
       price_map 包含股票 + SPY（rs_score 基准）。
     """
     from core.data_store import DataStore
-    from core.universe import get_tickers, get_stock_info
+    from core.market_calendar import is_us_trading_day
 
-    tickers = get_tickers(universe)
+    local_only = not auto_update
+    tickers = _universe.get_tickers(universe, local_only=local_only)
+    sources = _universe.get_universe_sources(universe)
+    if not tickers or any(meta.get('source') == 'builtin_stale' for meta in sources.values()):
+        raise ValueError('股票池没有完整可用成分来源，请检查在线来源或本地成分缓存')
     end_date = date.today().strftime('%Y-%m-%d')
-    start_date = (date.today() - timedelta(days=300)).strftime('%Y-%m-%d')
+    start_day = date.today() - timedelta(days=300)
+    # 休市日起点永远没有K线，会让DataStore误判历史缺口而反复全量下载。
+    while not is_us_trading_day(start_day):
+        start_day += timedelta(days=1)
+    start_date = start_day.strftime('%Y-%m-%d')
 
     store = DataStore()
     price_map = store.get(tickers + ['SPY'], start=start_date, end=end_date,
-                          min_rows=60, auto_update=True)
+                          min_rows=60, auto_update=auto_update)
 
     spy_df = price_map.get('SPY')
     spy_close = spy_df['close'] if spy_df is not None else None
-    stock_info = get_stock_info(tickers)
-    return tickers, price_map, spy_close, stock_info
+    stock_info = _universe.get_stock_info(tickers, local_only=local_only)
+    return tickers, price_map, spy_close, stock_info, sources
 
 
 # ── 扫描全股票池因子 ───────────────────────────────────────
 
-def scan_factors(universe: str = 'sp500', top: int = 50, force: bool = False) -> dict:
+def scan_factors(universe: str = 'sp500', top: int = 100, force: bool = False) -> dict:
     """
     返回股票池内各股最新一天的因子数据（技术 + 基本面），按 rs_score 降序。
 
     缓存策略：
     - 缓存有效 → 立即返回
     - 缓存过期 → 立即返回旧缓存（含 scanning=True），后台启动刷新
-    - 无缓存（首次）→ 同步等待完成
+    - 无缓存（首次）→ 立即返回 scanning，客户端轮询
     """
-    if not force and _cache_valid(universe):
-        return _scan_cache[universe]['data']
-
-    # 关键：t.join() 必须在锁外，否则与 _run_scan finally 里的 lock.acquire() 死锁
-    thread_to_wait = None
+    valid = _cache_valid(universe)
     with _scan_lock:
-        if not _scan_running.get(universe, False):
+        # 失败后轮询不自动重试；用户刷新才重新启动，避免永久 loading。
+        if (force or (not valid and universe not in _scan_errors)) and not _scan_running.get(universe):
+            _scan_errors.pop(universe, None)
             _scan_running[universe] = True
-            t = threading.Thread(
-                target=_run_scan, args=(universe, top), daemon=True
-            )
-            t.start()
-            if universe not in _scan_cache:
-                thread_to_wait = t   # 首次运行，没有任何缓存可返回，需等待
-            # 否则有旧缓存 → 后台刷新，直接返回 stale
-
-    if thread_to_wait is not None:
-        thread_to_wait.join()
-
-    entry = _scan_cache.get(universe)
-    if entry:
-        data = entry['data']
-        is_bg = _scan_running.get(universe, False)
-        return {**data, 'scanning': is_bg}
-    return {'rows': [], 'coverage': {}, 'total': 0, 'scanning': True}
+            threading.Thread(target=_run_scan, args=(universe, 0), daemon=True).start()
+        entry = _scan_cache.get(universe)
+        data = dict(entry['data']) if entry else {'rows': [], 'coverage': {}, 'total': 0}
+        data['rows'] = data.get('rows', [])[:top] if top else data.get('rows', [])
+        data['returned_count'] = len(data['rows'])
+        data['scanning'] = bool(_scan_running.get(universe))
+        data['error'] = _scan_errors.get(universe)
+        data['status'] = 'scanning' if data['scanning'] else ('error' if data['error'] else 'ready')
+        return data
 
 
 def _run_scan(universe: str, top: int) -> None:
-    """实际扫描逻辑，在后台线程中运行。"""
+    """失败保留上次成功结果，并给轮询返回终态。"""
     try:
-        entry = {'ts': time.time(), 'data': _do_scan(universe, top)}
+        result = _do_scan(universe, top)
+        entry = {'ts': time.time(), 'spy_sig': list(_current_spy_sig()), 'data': result}
         _scan_cache[universe] = entry
-        _write_file_cache(universe, entry)   # 同步落盘，供其他进程/重启后复用
+        _write_file_cache(universe, entry)
+    except Exception as exc:
+        _scan_errors[universe] = str(exc) or type(exc).__name__
     finally:
         with _scan_lock:
             _scan_running.pop(universe, None)
 
 
-def _do_scan(universe: str, top: int) -> dict:
+def _do_scan(universe: str, top: int, auto_update: bool = False) -> dict:
     """
     同步扫描全股票池，返回结果 dict。
 
@@ -265,13 +288,24 @@ def _do_scan(universe: str, top: int) -> dict:
     earnings_avoid_days    = int(config.get('EARNINGS_AVOID_DAYS') or 2)
     earnings_cache: dict   = {}
 
-    tickers, price_map, spy_close, stock_info = _load_price_map(universe)
+    started = time.monotonic()
+    if auto_update:
+        tickers, price_map, spy_close, stock_info, sources = _load_price_map(universe, auto_update=True)
+    else:
+        tickers, price_map, spy_close, stock_info, sources = _load_price_map(universe)
+    if spy_close is None or spy_close.dropna().empty:
+        raise ValueError('SPY 行情缺失，无法生成有效 RS 排名')
 
     if earnings_avoid_enabled:
         from core.earnings import prefetch_earnings
         earnings_cache = prefetch_earnings(tickers)
 
     rs_params = get_factor_params_from_db('rs_score')
+    from strategies.factors.rs_score import _parse_weights
+    windows = _parse_weights(str(rs_params.get('weights', '') or ''))
+    min_period = min(p for p, _ in windows) if windows else int(rs_params.get('period', 63))
+    if len(spy_close.dropna()) <= min_period:
+        raise ValueError('SPY 行情不足，无法生成有效 RS 排名')
     strategy = RSMomentum(
         rs_period=int(rs_params.get('period', 63)),
         rs_weights=str(rs_params.get('weights', '') or ''),
@@ -283,19 +317,15 @@ def _do_scan(universe: str, top: int) -> dict:
     rows = []
     total_scanned = 0
     for sym in tickers:
+        if _universe.is_non_tradable_symbol(sym):
+            continue
         df = price_map.get(sym)
         if df is None or len(df) < 60:
             continue
-        total_scanned += 1
         try:
             sig_df = strategy.generate_signals(df)
             last   = sig_df.iloc[-1]
             info   = stock_info.get(sym, {})
-
-            if universe == 'ai':
-                cap = info.get('market_cap_b')
-                if cap is not None and (cap < 10.0 or cap > 500.0):
-                    continue
 
             row = {
                 "symbol":        sym,
@@ -308,6 +338,9 @@ def _do_scan(universe: str, top: int) -> dict:
                 "uptrend":       bool(last.get('uptrend', False)),
                 "not_crashed":   bool(last.get('not_crashed', True)),
                 "signal":        int(last.get('signal', 0)),
+                "as_of":         (str(sig_df.index[-1].date())
+                                  if hasattr(sig_df.index[-1], 'date')
+                                  else str(sig_df.index[-1])[:10]),
                 "market_cap_b":  info.get('market_cap_b'),
                 "industry":      info.get('industry'),
                 "sector":        info.get('sector'),
@@ -323,10 +356,15 @@ def _do_scan(universe: str, top: int) -> dict:
                     if earnings_avoid_enabled else None
                 ),
             }
+            if not math.isfinite(row['rs_score']):
+                continue
+            total_scanned += 1
             rows.append(row)
         except Exception:
             continue
 
+    if not rows:
+        raise ValueError(f'股票池 {len(tickers)} 只均未获得有效行情/RS 数据')
     rows.sort(key=lambda x: x['rs_score'], reverse=True)
     top_rows = rows[:top] if top else rows
 
@@ -338,14 +376,29 @@ def _do_scan(universe: str, top: int) -> dict:
     n = len(rows)
     coverage = {
         col: {
-            'total': n,
+            'total': len(tickers),
             'valid': sum(1 for r in rows if r.get(col) is not None),
-            'pct':   round(sum(1 for r in rows if r.get(col) is not None) / n * 100, 1) if n else 0,
+            'pct':   round(sum(1 for r in rows if r.get(col) is not None) / len(tickers) * 100, 1) if tickers else 0,
         }
         for col in factor_cols
     }
 
-    return _clean_floats({'rows': top_rows, 'coverage': coverage, 'total': n})
+    spy_last_idx = spy_close.dropna().index.max()
+    spy_as_of_date = spy_last_idx.date() if hasattr(spy_last_idx, 'date') else pd.Timestamp(spy_last_idx).date()
+    target_closed_day = _market_calendar.last_closed_us_trading_day()
+    lag_trading_days = _market_calendar.count_us_trading_days_between(spy_as_of_date, target_closed_day)
+    market_status = _market_calendar.get_us_market_status()
+
+    return _clean_floats({'rows': top_rows, 'coverage': coverage, 'total': n,
+        'universe_count': len(tickers), 'scanned_count': total_scanned,
+        'uncovered_count': len(tickers) - total_scanned, 'returned_count': len(top_rows),
+        'data_as_of': spy_as_of_date.isoformat(),
+        'target_date': target_closed_day.isoformat(),
+        'lag_trading_days': lag_trading_days,
+        'market_status': market_status,
+        'updated_at': datetime.now().astimezone().isoformat(timespec='seconds'),
+        'elapsed_seconds': round(time.monotonic() - started, 2),
+        'sources': sources})
 
 
 def _compute_fcf_yield(info: dict) -> float | None:
@@ -402,14 +455,17 @@ def _compute_ytd(df) -> float | None:
         return None
 
 
-def get_stock_factors(symbol: str, days: int = 120) -> dict:
+def get_stock_factors(symbol: str, days: int = 120, *, years: int | None = None) -> dict:
     """返回单股 OHLCV + 全因子时序数据"""
     from core.data_store import DataStore
     from strategies.rs_momentum import RSMomentum
     from core.universe import get_stock_info
 
-    end_date = date.today().strftime('%Y-%m-%d')
-    start_date = (date.today() - timedelta(days=days + 200)).strftime('%Y-%m-%d')
+    today = pd.Timestamp(date.today())
+    visible_from = today - pd.DateOffset(years=years) if years is not None else None
+    end_date = today.date().isoformat()
+    start_date = ((visible_from if visible_from is not None else today - timedelta(days=days))
+                  - timedelta(days=200)).date().isoformat()
 
     store = DataStore()
     price_map = store.get([symbol, 'SPY'], start=start_date, end=end_date,
@@ -434,7 +490,7 @@ def get_stock_factors(symbol: str, days: int = 120) -> dict:
     # 复用 ma_fast/ma_slow 输出字段，值改为 EMA。策略内部的 MA10>MA20 趋势过滤不受影响。
     sig_df['ema7'] = sig_df['close'].ewm(span=7, adjust=False).mean()
     sig_df['ema21'] = sig_df['close'].ewm(span=21, adjust=False).mean()
-    sig_df = sig_df.tail(days)
+    sig_df = sig_df.loc[visible_from:] if visible_from is not None else sig_df.tail(days)
 
     # 基本面快照
     info = get_stock_info([symbol]).get(symbol, {})
@@ -499,344 +555,26 @@ def get_stock_factors(symbol: str, days: int = 120) -> dict:
     }
 
 
-# ── 内部人买入 ─────────────────────────────────────────────
-
-def get_insider_data(days: int = None, min_value_k: int = None) -> list[dict]:
-    """
-    返回近期内部人净买入记录，按买入金额降序排列。
-    使用 core/insider.py 的 20 小时缓存，不重复请求。
-    """
-    from core.insider import get_insider_buys
-    from core.universe import get_tickers
-    _days        = days        or config.INSIDER_DAYS
-    _min_value_k = min_value_k or config.INSIDER_MIN_VALUE_K
-
-    universe_set = set(get_tickers('sp500+ndx'))
-    raw = get_insider_buys(days=_days, min_value_k=_min_value_k)
-    rows = [
-        {
-            'symbol':      sym,
-            'score':       info['score'],
-            'count':       info['count'],
-            'total_value': info['total_value'],
-            'last_date':   info.get('last_date', ''),
-            'in_universe': sym in universe_set,
-        }
-        for sym, info in raw.items()
-    ]
-    rows.sort(key=lambda x: x['total_value'], reverse=True)
-    return rows
-
-
-# ── 5x 候选筛选器（8 维打分，满分 19）────────────────────────
-
-_FIVEBAGGER_CACHE    = os.path.join(os.path.dirname(__file__), '..', '..', 'data', 'fivebagger_cache.json')
-_QUARTERLY_CACHE     = os.path.join(os.path.dirname(__file__), '..', '..', 'data', '.quarterly_cache.pkl')
-_FIVEBAGGER_TTL_DAYS = 7
-
-
-def _load_quarterly_cache() -> dict:
-    import pickle
-    from datetime import datetime, timedelta
-    path = os.path.normpath(_QUARTERLY_CACHE)
-    if os.path.exists(path):
-        try:
-            with open(path, 'rb') as f:
-                stored = pickle.load(f)
-            if datetime.now() - stored.get('_time', datetime.min) < timedelta(days=7):
-                return stored.get('data', {})
-        except Exception:
-            pass
-    return {}
-
-
-def _save_quarterly_cache(data: dict):
-    import pickle
-    from datetime import datetime
-    path = os.path.normpath(_QUARTERLY_CACHE)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    try:
-        with open(path, 'wb') as f:
-            pickle.dump({'_time': datetime.now(), 'data': data}, f)
-    except Exception:
-        pass
-
-
-def _fetch_rev_accel(sym: str):
-    """季报营收加速度：最新季 YoY 增长率 - 上季 YoY 增长率。正值=加速。"""
-    import yfinance as yf
-    try:
-        qf = yf.Ticker(sym).quarterly_financials
-        if qf is None or qf.empty:
-            return None
-        rev_row = None
-        for label in ['Total Revenue', 'Revenue', 'Operating Revenue']:
-            if label in qf.index:
-                rev_row = qf.loc[label].sort_index(ascending=False).dropna()
-                break
-        if rev_row is None or len(rev_row) < 5:
-            return None
-        q0, q1 = rev_row.iloc[0], rev_row.iloc[1]
-        q4 = rev_row.iloc[4] if len(rev_row) > 4 else None
-        q5 = rev_row.iloc[5] if len(rev_row) > 5 else None
-        if q4 and abs(q4) > 0 and q5 and abs(q5) > 0:
-            return float((q0 - q4) / abs(q4) - (q1 - q5) / abs(q5))
-    except Exception:
-        pass
-    return None
-
-
-def _batch_rs_scores(symbols: list) -> dict:
-    """批量计算 63 日 RS vs SPY，返回 {sym: float}。"""
-    import yfinance as yf
-    if not symbols:
-        return {}
-    try:
-        df = yf.download(list(set(symbols + ['SPY'])), period='100d',
-                         progress=False, auto_adjust=True)['Close']
-        if df.empty:
-            return {}
-        ret = df.pct_change(63).iloc[-1]
-        spy_val = ret.get('SPY', 0)
-        spy = float(spy_val) if spy_val == spy_val else 0.0  # NaN guard
-        result = {}
-        for s in symbols:
-            if s not in ret.index:
-                continue
-            v = ret.get(s)
-            if v is None or v != v:  # None or NaN
-                continue
-            result[s] = float(v) - spy
-        return result
-    except Exception:
-        return {}
-
-
-def _score_candidate(info: dict, ins: dict, rev_accel, rs) -> tuple:
-    """8 维打分，返回 (total_score, breakdown_dict)。"""
-    score = 0
-    bd = {}
-
-    # 1. 规模（$0.2B–$5B）
-    cap = info.get('market_cap_b')
-    s = 2 if cap and 0.2 <= cap <= 2 else (1 if cap and cap <= 5 else 0)
-    score += s; bd['size'] = s
-
-    # 2. 营收增长 YoY
-    rv = info.get('revenue_growth')
-    s = 3 if rv and rv > 0.50 else (2 if rv and rv > 0.30 else (1 if rv and rv > 0.15 else 0))
-    score += s; bd['rev_growth'] = s
-
-    # 3. 营收加速（季报）
-    s = 2 if rev_accel and rev_accel > 0.05 else (1 if rev_accel and rev_accel > 0 else 0)
-    score += s; bd['rev_accel'] = s
-
-    # 4. PS 估值
-    ps = info.get('ps_ratio')
-    s = 3 if ps and ps < 2 else (2 if ps and ps < 5 else (1 if ps and ps < 10 else 0))
-    score += s; bd['ps_ratio'] = s
-
-    # 5. 毛利率
-    gm = info.get('gross_margins')
-    s = 2 if gm and gm > 0.60 else (1 if gm and gm > 0.40 else 0)
-    score += s; bd['gross_margin'] = s
-
-    # 6. 内幕买入（90 天）
-    s = min(ins.get('score', 0), 3) if ins else 0
-    score += s; bd['insider'] = s
-
-    # 7. 价格动量 RS vs SPY
-    s = 2 if rs and rs > 0.05 else (1 if rs and rs > 0 else 0)
-    score += s; bd['rs_momentum'] = s
-
-    # 8. 财务健康（FCF + D/E）
-    fcf_ok = (info.get('free_cashflow') or 0) > 0
-    de_ok  = info.get('debt_to_equity') is not None and info['debt_to_equity'] < 1.0
-    s = 2 if (fcf_ok and de_ok) else (1 if (fcf_ok or de_ok) else 0)
-    score += s; bd['fin_health'] = s
-
-    return score, bd
-
-
-def screen_fivebagger(force: bool = False) -> dict:
-    """
-    Russell 2000 5x 候选筛选器，8 维打分（满分 19）。
-    Phase 1（快速）：市值 $0.2–5B + 营收 YoY > 10%（yf.info 7 天缓存）
-    Phase 2（深度）：季报营收加速 + 批量 RS（仅对 Phase 1 候选，通常 100–300 只）
-    结果缓存 7 天，force=True 强制重算。
-    """
-    import json
-    from datetime import datetime, timedelta
-
-    cache_path = os.path.normpath(_FIVEBAGGER_CACHE)
-    if not force and os.path.exists(cache_path):
-        try:
-            with open(cache_path, encoding='utf-8') as f:
-                cached = json.load(f)
-            if datetime.now() - datetime.fromisoformat(cached['last_updated']) < timedelta(days=_FIVEBAGGER_TTL_DAYS):
-                return cached
-        except Exception:
-            pass
-
-    from core.universe import get_russell2000_tickers, get_stock_info
-    from core.insider import get_insider_buys
-
-    print("  [5x] 获取 Russell 2000 股票池...")
-    tickers     = get_russell2000_tickers()
-    total_scanned = len(tickers)
-
-    print(f"  [5x] 批量查询 {total_scanned} 只基本信息（7 天缓存）...")
-    info_map    = get_stock_info(tickers)
-    insider_map = get_insider_buys(days=90, min_value_k=100)
-
-    # Phase 1：快速预筛
-    candidates = [
-        s for s in tickers
-        if (info_map.get(s, {}).get('market_cap_b') or 0) >= 0.2
-        and (info_map.get(s, {}).get('market_cap_b') or 999) <= 5.0
-        and (info_map.get(s, {}).get('revenue_growth') or -1) > 0.10
-    ]
-    print(f"  [5x] Phase 1 候选 {len(candidates)} 只，进入 Phase 2...")
-
-    # Phase 2a：批量 RS（快，几秒）
-    rs_map = _batch_rs_scores(candidates)
-
-    # Phase 2b：季报营收加速（带 7 天缓存，只查新出现的 symbol）
-    q_cache = _load_quarterly_cache()
-    need_q  = [s for s in candidates if s not in q_cache]
-    if need_q:
-        print(f"  [5x] 查询季报加速：{len(need_q)} 只...")
-        for i, sym in enumerate(need_q, 1):
-            q_cache[sym] = _fetch_rev_accel(sym)
-            if i % 25 == 0:
-                print(f"    {i}/{len(need_q)}")
-        _save_quarterly_cache(q_cache)
-
-    # Phase 3：打分并排序
-    rows = []
-    for sym in candidates:
-        info  = info_map.get(sym, {})
-        ins   = insider_map.get(sym, {})
-        accel = q_cache.get(sym)
-        rs    = rs_map.get(sym)
-        total, bd = _score_candidate(info, ins, accel, rs)
-        rows.append({
-            'symbol':            sym,
-            'score':             total,
-            'breakdown':         bd,
-            'market_cap_b':      info.get('market_cap_b'),
-            'revenue_growth':    info.get('revenue_growth'),
-            'rev_accel':         round(accel, 3) if accel is not None else None,
-            'ps_ratio':          info.get('ps_ratio'),
-            'gross_margins':     info.get('gross_margins'),
-            'insider_score':     ins.get('score', 0) if ins else 0,
-            'insider_count':     ins.get('count', 0) if ins else 0,
-            'insider_value':     ins.get('total_value', 0) if ins else 0,
-            'last_insider_date': ins.get('last_date', '') if ins else '',
-            'rs_score':          round(rs, 3) if rs is not None else None,
-            'free_cashflow':     info.get('free_cashflow'),
-            'debt_to_equity':    info.get('debt_to_equity'),
-            'sector':            info.get('sector') or '',
-            'industry':          info.get('industry') or '',
-        })
-
-    rows.sort(key=lambda x: x['score'], reverse=True)
-
-    result = _clean_floats({
-        'rows':          rows[:30],
-        'last_updated':  datetime.now().isoformat(timespec='seconds'),
-        'total_scanned': total_scanned,
-        'total_passed':  len(rows),
-    })
-
-    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-    try:
-        with open(cache_path, 'w', encoding='utf-8') as f:
-            json.dump(result, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
-
-    return result
-
-
-# ── 叙事错位观察名单 ─────────────────────────────────────────
-
-_NARRATIVE_PATH = os.path.join(os.path.dirname(__file__), '..', '..', 'data', 'narrative_watchlist.json')
-
-
-def list_narrative_watchlist() -> list[dict]:
-    import json
-    path = os.path.normpath(_NARRATIVE_PATH)
-    if not os.path.exists(path):
-        return []
-    with open(path, encoding='utf-8') as f:
-        return json.load(f)
-
-
-def _save_narrative_watchlist(entries: list[dict]):
-    import json
-    path = os.path.normpath(_NARRATIVE_PATH)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(entries, f, ensure_ascii=False, indent=2)
-
-
-def upsert_narrative_entry(symbol: str, old_category: str, new_narrative: str,
-                            thesis_notes: str, target_price=None) -> dict:
-    from datetime import datetime
-    entries = list_narrative_watchlist()
-    sym = symbol.upper().strip()
-    now = datetime.now().isoformat(timespec='seconds')
-
-    for entry in entries:
-        if entry['symbol'] == sym:
-            entry.update({
-                'old_category':  old_category,
-                'new_narrative': new_narrative,
-                'thesis_notes':  thesis_notes,
-                'target_price':  target_price,
-                'updated_at':    now,
-            })
-            _save_narrative_watchlist(entries)
-            return entry
-
-    entry = {
-        'id':            max((e['id'] for e in entries), default=0) + 1,
-        'symbol':        sym,
-        'old_category':  old_category,
-        'new_narrative': new_narrative,
-        'thesis_notes':  thesis_notes,
-        'target_price':  target_price,
-        'added_at':      now,
-        'updated_at':    now,
-    }
-    entries.append(entry)
-    _save_narrative_watchlist(entries)
-    return entry
-
-
-def delete_narrative_entry(entry_id: int) -> bool:
-    entries = list_narrative_watchlist()
-    new_entries = [e for e in entries if e['id'] != entry_id]
-    if len(new_entries) == len(entries):
-        return False
-    _save_narrative_watchlist(new_entries)
-    return True
-
-
 # CLI 入口（供 scheduler 定时预热市场扫描缓存）：
-#   uv run python -m web.services.factor_svc --universe ai --top 50
+#   uv run python -m web.services.factor_svc --universe sp500+ndx --top 50
 if __name__ == '__main__':
     import argparse
     import logging
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s', datefmt='%H:%M:%S')
     _p = argparse.ArgumentParser(description='预热市场扫描因子缓存')
-    _p.add_argument('--universe', default='ai', help='股票池(默认 ai)')
+    _p.add_argument('--universe', default='sp500+ndx', help='股票池(默认 sp500+ndx)')
     _p.add_argument('--top', type=int, default=50, help='输出前 N(默认 50)')
+    _p.add_argument('--update', action='store_true', help='扫描前先联网增量更新行情')
     _args = _p.parse_args()
 
-    _entry = {'ts': time.time(), 'data': _do_scan(_args.universe, _args.top)}
+    _entry = {
+        'ts': time.time(),
+        'spy_sig': list(_current_spy_sig()),
+        'data': _do_scan(_args.universe, _args.top, auto_update=_args.update),
+    }
+    if _args.update:
+        _entry['spy_sig'] = list(_current_spy_sig())
     _scan_cache[_args.universe] = _entry
     _write_file_cache(_args.universe, _entry)
     print(f"[factor_svc] 预热完成 universe={_args.universe} "

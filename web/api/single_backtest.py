@@ -17,6 +17,13 @@ def run(params: dict = Body(...)):
     for k in required:
         if not params.get(k):
             raise HTTPException(status_code=400, detail=f'缺少必填参数: {k}')
+    from core.universe import is_non_tradable_symbol
+    sym = str(params.get('symbol') or '').strip().upper()
+    if is_non_tradable_symbol(sym):
+        raise HTTPException(
+            status_code=400,
+            detail=f'{sym} 属于参考指数（如 VIX），不支持作为普通股票进行回测或交易',
+        )
     from web.services.single_backtest_svc import submit
     task_id = submit(params)
     return {'task_id': task_id}

@@ -1,290 +1,158 @@
 # QuanTrading
 
-基于 Interactive Brokers（IBKR）的个人量化交易平台，目标资金 ~$60K，策略为**日线波段交易**（非日内/高频）。使用 yfinance 做历史回测，IB Gateway 做模拟/实盘执行，配套 Web UI 做监控与管理。
+个人量化研究、回测与模拟盘平台，覆盖 **美股（S&P 500 / NASDAQ 100 / Russell 2000）** 与 **A 股分板块（沪深主板 / 创业板 / 科创板）** 日线波段策略。
+Web UI **零券商依赖**，基于本地 Parquet 行情缓存 + SQLite 运行；根目录另保留可选 IB Gateway 命令行执行脚本。
 
 ---
 
 ## 环境要求
 
-- Python 3.12
-- Node.js 18+（前端构建）
-- IB Gateway 或 TWS（实盘/模拟盘执行，选股回测不需要）
+- Python 3.12（由 `uv` 管理，环境位于 `.venv/`）
+- Node.js 18+ & `pnpm`（前端构建）
 
 ---
 
-## 安装
+## 安装与启动
 
 ```bash
-# 1. 安装 uv（macOS 可用：brew install uv）
-# 2. 使用项目声明的 Python 3.12 和 uv.lock 同步依赖
+# 1. 同步 Python 依赖
 uv sync
 
-# 3. 创建 .env 文件（已加入 .gitignore）
+# 2. 创建 .env 文件（已加入 .gitignore）
 cat > .env << EOF
 DB_PATH=data/quantrading.db
-IB_HOST=127.0.0.1
-IB_PORT=4002
-IB_CLIENT_ID=1
-IB_TIMEOUT=60
 EOF
-```
 
-> 数据库为 SQLite，路径由 `DB_PATH` 指定，首次运行自动创建。
-> IB_PORT：模拟盘 `4002`，实盘 `4001`。
-
-风控/策略参数通过 Web UI「系统配置」页管理，持久化到 DB `config_store` 表，无需手动编辑文件。
-
----
-
-## Web UI 启动
-
-```bash
-# 首次运行需构建前端
+# 3. 首次运行构建前端
 cd web/frontend && pnpm install --frozen-lockfile && pnpm run build && cd ../..
 
-# 生产模式（推荐）：http://localhost:3001
+# 4. 启动或平滑重启 Web UI（生产模式，推荐；已在运行会自动先停再启）：http://localhost:3001
 ./start_web.sh
 
-# 开发模式：API 热重载 + Vite 快速刷新
+# 开发模式（FastAPI 热重载 + Vite 快速刷新，同样支持自动重启）：http://localhost:5178
 ./start_web.sh --dev
-# 开发时访问 http://localhost:5178
+
+# 停止 Web UI
+./stop_web.sh
 ```
 
-### 功能页面
-
-| 页面 | URL | 是否需要 IB | 说明 |
-|------|-----|------------|------|
-| 持仓总览 | `/#/` | 可选 | 余额/持仓/资产配比需 IB；净值曲线/订单历史不需要 |
-| 因子看板 | `/#/factors` | 否 | 因子注册表管理：开启/关闭、调整参数 |
-| 市场扫描 | `/#/scanner` | 否 | 全股票池因子扫描 + 内幕买入面板，点击个股展开详情 |
-| 策略回测 | `/#/backtest` | 否 | 参数化回测，异步执行，含净值曲线/交易明细 |
-| 任务调度 | `/#/scheduler` | 否 | 管理定时任务，查看执行日志 |
-| 系统配置 | `/#/config` | 否 | 风控/策略参数实时修改 |
-
-### 调度器预设任务
-
-默认关闭，在 Web UI 中手动开启：
-
-| Task ID | 说明 | Cron（北京时间） |
-|---------|------|----------------|
-| `auto_trader` | OPG 下单 | `0 22 * * 1-5` |
-| `confirm_fills` | 成交确认 | `35 22 * * 1-5` |
-| `sp500_scanner` | 收盘扫描 | `0 6 * * 2-6` |
-| `data_update` | 数据更新 | `0 7 * * 2-6` |
+> 数据库为 SQLite（默认 `data/quantrading.db`），首次运行自动建表；美股策略与风控参数在 Web UI「系统配置」页实时修改并持久化到 `config_store` 表。
 
 ---
 
-## 每日操作流程
+## Web UI 功能模块（零券商依赖）
 
-```bash
-# 北京时间 22:00（美东 9:00 AM，开盘前30分钟）
-uv run python auto_trader.py --run          # 提交 OPG 单，提交完即可断开
-
-# 北京时间 22:35（美东 9:35 AM，开盘后5分钟）
-uv run python confirm_fills.py              # 查询成交回报，回写 DB，写日志
-```
-
----
-
-## 模块独立运行
-
-### 选股扫描（无需 IB）
-
-```bash
-uv run python sp500_scanner.py                                 # 扫描 S&P 500，显示前15名
-uv run python sp500_scanner.py --top 20                        # 显示前20名
-uv run python sp500_scanner.py --held NVDA AMD STX             # 监控持仓卖出报警
-uv run python sp500_scanner.py --universe nasdaq100            # 切换股票池
-uv run python sp500_scanner.py --extra TSLA PLTR --held NVDA   # 追加自选股
-```
-
-### 回测（无需 IB）
-
-```bash
-uv run python -m tests.backtest_rs --period 3mo                          # 最近3个月
-uv run python -m tests.backtest_rs --start 2024-01-01 --end 2024-12-31  # 指定区间
-uv run python -m tests.backtest_rs --start 2025-01-01 --daily           # 含每日持仓明细
-uv run python -m tests.backtest --symbol NVDA --fast 5 --slow 20         # MA 均线单股回测
-```
-
-### 自动交易（需要 IB Gateway）
-
-```bash
-uv run python auto_trader.py --run                     # 正式下单
-uv run python auto_trader.py --run --held NVDA AMD     # 同时监控持仓止损
-uv run python auto_trader.py --dry-run                 # 仅预览信号，不下单
-uv run python auto_trader.py --dry-run --universe nasdaq100
-```
-
-OPG 限价保护：买入限价 = 昨收 × (1 + `MAX_ENTRY_SLIPPAGE`)，默认 1%，开盘跳空超阈值自动放弃。
-
-### 成交确认（需要 IB Gateway）
-
-```bash
-uv run python confirm_fills.py                         # 确认今日成交（9:35 AM ET 后运行）
-uv run python confirm_fills.py --date 2026-03-21       # 补确认历史某天
-```
-
-### 数据质量比对
-
-```bash
-uv run python -m tools.compare_data --symbols AAPL NVDA MSFT --start 2024-01-01
-uv run python -m tools.compare_data --universe sp500 --sample 30 --start 2024-06-01
-```
+| 页面 | URL | 说明 |
+|------|-----|------|
+| 持仓总览（本地模拟盘） | `/` | 独立 SQLite 模拟账本（`paper_*` 表），基于本地 Parquet 每日推进客观 RS 动量策略，展示持仓、止损监控、净值曲线（对比 SPY）、下日候选信号与成交 CSV 导出 |
+| 回测 | `/backtest` | 3 个 Tab：**策略回测**（含 Walk-Forward 与历史记录）/ **单股回测**（纯现金 1x EMA21 补仓 vs RSMomentum / B&H）/ **股票对比**（多只正股或宽基指数收益、回撤与相关性对比） |
+| 市场扫描 | `/scanner` | 纯本地美股多池（SP500+NDX / SP500 / NDX / Russell2000 / 三池合并）因子扫描，秒开，点击代码弹出共享 K 线与基本面详情 |
+| A股量化 | `/cn` | 沪深主板（±10%）、创业板（±20%）、科创板（±20%，200 股起步）三板块严格隔离的**策略回测**与**选股扫描**（RS 趋势动量 + 周期动能轮动 + 板块大盘温度） |
+| 风险监控 | `/risk` | 风险总览 / 市场与组合（VIX 期限结构 + 模拟盘持仓相关性）/ 杠杆压力监控 |
+| 任务调度 | `/scheduler` | **统一的行情补齐与调度中心**：集中展示美股与 A 股三板块本地行情状态，一键补齐缺失交易日与中间空洞，管理定时任务并查看实时日志 |
+| 系统配置 | `/config` | 美股风控、止损、熔断、过滤、策略与 MSS 自适应参数实时编辑与数据库重载 |
 
 ---
 
-## IB Gateway 配置
+## 任务调度预设任务（全部按北京时间）
 
-| 模式 | IB Gateway 端口 | TWS 端口 |
-|------|----------------|---------|
-| 模拟盘 | 4002 | 7497 |
-| 实盘 | 4001 | 7496 |
+所有美股与 A 股 K 线数据的增量更新与停服补齐均统一收口在「任务调度」页（业务页面仅读本地 Parquet 缓存，不重复联网）：
 
-开启步骤：Configuration → API → Settings → **Enable ActiveX and Socket Clients**，并关闭只读模式。
+| Task ID | 说明 | 默认 Cron（北京） |
+|---------|------|-------------------|
+| `log_cleanup` | 清理 3 天前过期日志、过期执行记录及已下线任务孤儿记录（保护 `trading.log` / `server.log`） | `0 5 * * *`（每天 05:00） |
+| `data_update` | 美股行情补齐（`SP500+NDX` + 宽基/11 行业 ETF，支持停服多日补齐与 SPY 对照空洞修复） | `15 6 * * 2-6`（周二至六 06:15） |
+| `risk_snapshot` | 风险快照预热（风险温度计 + 美股杠杆压力落盘，FINRA 月度数据 7 天缓存，保障「风险监控」秒开） | `25 6 * * 2-6`（周二至六 06:25） |
+| `paper_trader` | 本地模拟盘收盘后推进（`--step --no-update`，直接复用本地最新行情） | `30 6 * * 2-6`（周二至六 06:30） |
+| `cn_data_update` | A 股三板块行情补齐（主板/创业板/科创板 + 基准指数，自动记忆历史停牌日与当期停牌豁免） | `35 15 * * 1-5`（周一至五 15:35） |
+| `data_health_check` | 美股全库深度健康检查与自动修复（历史缺口、价格偏移、数据空洞） | `30 7 * * 6`（每周六 07:30） |
 
-订单类型自动切换：
-- 美东 9:30–16:00 交易时段 → `DAY`
-- 盘前/盘后/周末 → `OPG`（开盘集合竞价限价单）
-
----
-
-## 策略说明
-
-### RS 动量买入条件（5 个同时满足）
-
-| 条件 | 参数 | 说明 |
-|------|------|------|
-| RS 跑赢 SPY | `rs_period=63` | 个股63日收益率超过 SPY |
-| 价格突破 | `breakout_period=50` | 收盘价 > 前50日最高收盘价 |
-| 放量确认 | `vol_multiplier=1.5` | 成交量 > 20日均量 × 1.5 |
-| 崩跌过滤 | `max_drawdown=-30%` | 距52周高点跌幅不超过30% |
-| 趋势向上 | MA50 > MA200 | 黄金交叉过滤 |/
-
-**卖出信号：** 价格创50日新高但成交量萎缩（量价背离）。
-
-### 多层止损体系
-
-| 类型 | 参数 | 说明 |
-|------|------|------|
-| 硬止损 | `STOP_LOSS_PCT=-15%` | 跌破入场价强制卖出 |
-| ATR 自适应 | `ATR_STOP_MULTIPLIER=2.5` | 入场价 - 2.5×ATR14，下限 -20% |
-| 移动止损 | 浮盈 >8% 后启用 | 从峰值回撤 7% 触发 |
-| 时间止损 | 20 交易日 | 持仓超时且未达 +5% 则卖出 |
-
-### 仓位管理
-
-| 参数 | 默认值 |
-|------|--------|
-| 最大持仓数 | 6 只 |
-| 单仓占比 | 净值 15%（约 $9,000） |
-| 同行业上限 | 3 只 |
-| 最小市值 | $10B |
-
-所有参数通过 Web UI 系统配置页实时修改，无需重启。
+> 盘中手动执行时会自动按最近已收盘交易日截断（美股 16:15 ET / A 股 15:05 北京时间），绝不写入未收盘 K 线。
 
 ---
 
-## 因子系统
+## 常用 CLI 命令
 
-因子注册表（`strategies/factors/registry.py`）共 20 个因子：
+```bash
+# 美股行情手动补齐（含关键指数/行业 ETF 与空洞检测）
+uv run python -m core.data_store --universe sp500+ndx --include-key-etfs --check-gaps
 
-**技术因子（参与信号）：** `rs_score` / `breakout` / `volume_surge` / `volume_divergence` / `trend_filter` / `drawdown_filter` / `volatility_filter` / `momentum_quality` / `obv_trend` / `sector_rs` / `atr` / `volume_ma`
+# A 股三板块行情手动补齐（含空洞检测）
+uv run python -m core.cn_data_store --board all --check-gaps
 
-**基本面因子（仅展示）：** `revenue_growth` / `earnings_growth` / `roe` / `debt_to_equity` / `fcf_yield` / `pe_ratio` / `pb_ratio` / `earnings_avoid`
+# 美股数据健康检查与自动修复
+uv run python -m tools.data_health --fix --no-volume
 
-新因子工作流：注册表加入（默认关闭）→ 单股回测验证 → `RSMomentum(extra_filters=['factor_key'])` 推入生产。
+# 清理 3 天前日志与执行记录（支持 --dry-run 预览）
+uv run python -m tools.clean_logs --days 3
+
+# 美股组合回测 / A 股分板块回测
+uv run python -m tests.backtest_rs --start 2024-01-01 --end 2024-12-31
+uv run python -m tests.backtest_cn --board main --strategy cn_rs_momentum
+
+# 离线单元测试
+uv run pytest
+```
 
 ---
 
 ## 项目结构
 
-```
+```text
 QuanTrading/
-├── sp500_scanner.py        # 选股：RS 扫描器
-├── auto_trader.py          # 执行：自动下单
-├── confirm_fills.py        # 确认：成交回报
-├── config.py               # 统一配置（.env + DB config_store）
-├── start_web.sh            # Web UI 一键启动
+├── config.py                 # 统一配置（.env + SQLite config_store）
+├── start_web.sh              # Web UI 一键启动脚本
+├── sp500_scanner.py          # 可选 CLI：美股 RS 收盘扫描
+├── auto_trader.py            # 可选 CLI：IB Gateway 自动下单
+├── confirm_fills.py          # 可选 CLI：IB 成交回报核对
 │
-├── core/                   # 核心基础设施
-│   ├── connection.py       # IB Gateway 连接管理
-│   ├── trading.py          # 下单封装
-│   ├── account.py          # 账户余额 + 持仓
-│   ├── universe.py         # 股票池（sp500 / nasdaq100 / russell2000）
-│   ├── data_store.py       # Parquet 本地存储（yfinance，回测+选股共用）
-│   ├── ibkr_data_store.py  # Parquet 本地存储（IBKR，数据验证用）
-│   ├── stock_news.py       # 个股 SEC 公告 + 分析师数据 + 新闻
-│   ├── earnings.py         # 财报日期查询
-│   ├── insider.py          # OpenInsider 内幕买入数据
-│   ├── database.py         # SQLite 操作
-│   ├── historical_data.py  # IBKR K 线拉取
-│   └── logger.py           # 日志（trading.log / server.log）
+├── core/                     # 核心基础设施
+│   ├── data_store.py         # 美股 Parquet 本地存储（yfinance，增量+空洞修复+防盘中污染）
+│   ├── cn_data_store.py      # A 股 Parquet 本地存储（akshare，前复权+空洞记忆+防盘中污染）
+│   ├── universe.py           # 美股成分股池（sp500 / nasdaq100 / russell2000）与基本面缓存
+│   ├── cn_universe.py        # A 股主板/创业板/科创板成分池与名称缓存
+│   ├── market_calendar.py    # 美股交易日历与已收盘日判定
+│   ├── cn_market.py          # A 股三板块交易制度（涨跌停/手数/税费）与收盘判定
+│   ├── cn_regime.py          # A 股板块大盘温度与急跌熔断
+│   ├── cn_backtest.py        # A 股分板块日线回测引擎
+│   ├── market_regime.py      # 美股 MSS 市场强度评分
+│   ├── pool_policy.py        # 客观策略股票池规范策略
+│   ├── database.py           # SQLite（scheduled_tasks / task_runs / config_store / orders）
+│   ├── paper_db.py           # SQLite 本地模拟盘账本（paper_* 四张表）
+│   ├── earnings.py           # 美股财报日历与回避过滤
+│   ├── stock_news.py         # 个股公告、分析师评级与新闻
+│   └── logger.py             # 日志系统（logs/trading.log & logs/server.log）
 │
-├── strategies/             # 策略层
-│   ├── rs_momentum.py      # 主策略
-│   ├── dynamic_factor.py   # Web 单股回测因子组合用
-│   └── factors/            # 因子模块库（20 个因子）
+├── strategies/               # 策略与因子层
+│   ├── rs_momentum.py        # 美股主策略（RS 动量 5 条件）
+│   ├── ema_pullback.py       # 美股单股回测引擎（纯现金 1x EMA21 补仓）
+│   ├── dynamic_factor.py     # 动态因子组合策略
+│   ├── cn_rs_momentum.py     # A 股 RS 趋势动量策略
+│   ├── cn_rotation.py        # A 股周期动能轮动策略
+│   └── factors/              # 生产技术因子库（8 个核心因子）
 │
-├── tests/                  # 回测
-│   ├── backtest_rs.py      # RS 动量组合回测
-│   └── backtest.py         # MA 均线单股回测
+├── tools/                    # 运维与数据工具
+│   ├── data_health.py        # 美股缓存健康检查与自动修复
+│   ├── clean_logs.py         # 过期日志、执行记录与孤儿记录清理
+│   ├── check_cache.py        # 本地缓存快速校验
+│   └── compare_data.py       # yfinance vs IBKR 数据比对
 │
-├── tools/
-│   └── compare_data.py     # yfinance vs IBKR 数据比对
+├── web/                      # Web UI（FastAPI + React + Vite + ECharts + Tailwind）
+│   ├── server.py             # FastAPI 入口（端口 3001，零 ib_insync 加载）
+│   ├── api/                  # 路由：paper_portfolio / factors / backtest / single_backtest / comparison / cn / risk / leverage / scheduler / config
+│   ├── services/             # 业务服务层
+│   └── frontend/             # React + TypeScript 前端（dist/ 由 FastAPI 静态托管）
 │
-├── web/                    # Web UI
-│   ├── server.py           # FastAPI 入口（端口 3001）
-│   ├── api/                # 路由
-│   ├── services/           # 服务层
-│   └── frontend/           # React + TypeScript + Vite + ECharts + Tailwind
+├── data/                     # 本地数据（gitignore）
+│   ├── stocks/               # 美股日线 Parquet
+│   ├── stocks_a/             # A 股日线与指数 Parquet
+│   └── quantrading.db        # SQLite 数据库
 │
-├── data/
-│   ├── stocks/             # yfinance Parquet（全股票池历史数据）
-│   ├── stocks_ibkr/        # IBKR Parquet（验证用）
-│   └── quantrading.db      # SQLite 数据库
-│
-└── logs/
-    ├── trading.log         # 交易执行日志
-    └── server.log          # Web 服务日志
+└── logs/                     # 运行日志（trading.log / server.log）
 ```
-
----
-
-## 数据流
-
-```
-选股信号：
-  yfinance → DataStore（Parquet）→ RSMomentum → 买卖信号
-  OpenInsider → 内幕买入参考
-  SEC EDGAR  → 公告 / 分析师数据 → Web 个股详情
-
-实盘执行：
-  auto_trader → core/trading → IBKR → orders 表
-  confirm_fills → ib.trades() → orders 表更新
-
-Web UI：
-  DataStore → factor_svc → 市场扫描 / 回测
-  portfolio_svc → ib.reqHistoricalData() → 持仓实时报价
-```
-
----
-
-## 回测业绩
-
-含市值/行业过滤，T+1 开盘价成交（OPG，无前瞻偏差）：
-
-| 区间 | 股票池 | 收益率 | SPY | 超额 | Sharpe |
-|------|--------|--------|-----|------|--------|
-| 2022 全年 | S&P 500 | -4.4% | -18.6% | **+14.2%** | -0.17 |
-| 2023 全年 | S&P 500 | +18.3% | +26.7% | -8.4% | 0.88 |
-| 2024 全年 | S&P 500 | **+65.7%** | +26.0% | **+39.7%** | 3.21 |
-| 2025-10 至今 | S&P 500 | +17.7% | -2.4% | **+20.1%** | 1.17 |
-
-推荐股票池：**S&P 500**。Russell 2000 小盘股假突破多，止损频繁，回测表现明显弱于 S&P 500。
 
 ---
 
 ## 免责声明
 
-本项目为个人量化研究工具，不构成投资建议。实盘交易存在亏损风险，请自行评估。
+本项目为个人量化研究与模拟测试工具，不构成任何投资建议。

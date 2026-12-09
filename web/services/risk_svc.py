@@ -8,50 +8,86 @@
 数据全走 yfinance（DataStore），零额外成本。
 """
 from __future__ import annotations
-import time
+import argparse
 import json
-import os
+import threading
+import time
+from pathlib import Path
 import numpy as np
 import pandas as pd
 from datetime import date, datetime, timedelta, timezone
 
 from core.data_store import DataStore
+from core.universe import get_tickers
 
 CASH_EQUIV = {'SGOV', 'BIL', 'USFR'}
-_CACHE: dict[str, tuple[float, dict]] = {}
-_TTL = 1800  # 30 分钟
+_CACHE_FILE = Path('data/.risk_thermometer_cache.json')
+_FEAR_GREED_CACHE_FILE = Path('data/.fear_greed_cache.json')
+_CNN_FEAR_GREED_URL = 'https://production.dataviz.cnn.io/index/fearandgreed/graphdata'
+_FEAR_GREED_LABELS: dict[str, str] = {
+    'extreme fear': '极度恐惧',
+    'fear': '恐惧',
+    'neutral': '中性',
+    'greed': '贪婪',
+    'extreme greed': '极度贪婪',
+}
+_LOCK = threading.Lock()
+_FG_LOCK = threading.Lock()
+# (disk_mtime, payload)
+_MEM_THERMO: tuple[float, dict] | None = None
+_MEM_FEAR_GREED: tuple[float, dict] | None = None
 
 
-def _cached(key: str, fn, force: bool = False):
-    now = time.time()
-    hit = _CACHE.get(key)
-    if hit and not force and now - hit[0] < _TTL:
-        return hit[1]
-    val = fn()
-    _CACHE[key] = (now, val)
-    return val
+def invalidate_cache() -> None:
+    """清除内存缓存，下次读取时自动从磁盘重新加载最新风险快照。"""
+    global _MEM_THERMO, _MEM_FEAR_GREED
+    with _LOCK:
+        _MEM_THERMO = None
+    with _FG_LOCK:
+        _MEM_FEAR_GREED = None
 
 
-def _ai_universe_symbols() -> list[str]:
-    """AI 关注池活跃成员（groups.<组>.symbols 扁平化），作为半导体/AI 硬件板块代理。"""
+def _disk_mtime() -> float:
     try:
-        raw = json.load(open(os.path.join('data', 'ai_universe.json')))
+        return _CACHE_FILE.stat().st_mtime if _CACHE_FILE.exists() else 0.0
+    except Exception:
+        return 0.0
+
+
+def _read_disk_cache() -> dict | None:
+    try:
+        raw = json.loads(_CACHE_FILE.read_text(encoding='utf-8'))
+        if isinstance(raw, dict) and 'vix_term' in raw:
+            return raw
+    except Exception:
+        pass
+    return None
+
+
+def _write_disk_cache(payload: dict) -> None:
+    try:
+        _CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _CACHE_FILE.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        tmp.replace(_CACHE_FILE)
+    except Exception:
+        pass
+
+
+def _core_index_symbols() -> list[str]:
+    """客观大盘核心池（SP500+NDX，仅读本地成分缓存），用于市场广度与龙头相对强度观察。"""
+    try:
+        return get_tickers('sp500+ndx', local_only=True)
     except Exception:
         return []
-    out: list[str] = []
-    for g in (raw.get('groups') or {}).values():
-        for s in (g.get('symbols') or []):
-            if isinstance(s, str):
-                out.append(s.upper())
-    return sorted(set(out))
 
 
 # ── 信号 1：VIX 期限结构 ────────────────────────────────────
-def _vix_term_structure() -> dict:
+def _vix_term_structure(auto_update: bool = False) -> dict:
     ds = DataStore()
     start = (date.today() - timedelta(days=200)).strftime('%Y-%m-%d')
     try:
-        d = ds.get(['^VIX', '^VIX3M'], start=start, auto_update=True)
+        d = ds.get(['^VIX', '^VIX3M'], start=start, auto_update=auto_update, allow_stale=not auto_update)
     except Exception as e:
         return {'available': False, 'error': str(e)}
     vix, vix3m = d.get('^VIX'), d.get('^VIX3M')
@@ -88,35 +124,21 @@ def _vix_term_structure() -> dict:
 # ── 信号 2：组合相关性 / 有效持仓数 ─────────────────────────
 def _get_holdings() -> tuple[list[str], dict[str, float], str]:
     """返回 (symbols, weights_by_mv, source)。
-    优先真实 IB 持仓（按市值权重）；IB 不可用时退回 AI 关注池（等权）。"""
+    仅读取本地模拟盘当前持仓（按市值权重）；空仓直接返回 none，不再用无关池充数。"""
     try:
-        from web.services import portfolio_svc
-        pos = portfolio_svc.get_positions()
-        syms, weights = [], {}
-        for p in pos:
-            s = (p.get('symbol') or '').upper()
-            if (not s.isalpha()) or s in CASH_EQUIV:   # 排除期权（含空格）与现金等价
-                continue
-            mv = abs(float(p.get('market_value') or 0))
-            if mv <= 0:
-                continue
-            syms.append(s)
-            weights[s] = mv
+        from web.services.paper_portfolio_svc import get_paper_holdings_for_risk
+        syms, weights = get_paper_holdings_for_risk()
         if syms:
-            tot = sum(weights.values())
-            weights = {s: weights[s] / tot for s in syms}
-            return syms, weights, 'ib'
+            return syms, weights, 'paper'
     except Exception:
         pass
-    # 兜底：AI 关注池等权
-    syms = _ai_universe_symbols()
-    if syms:
-        return syms, {s: 1 / len(syms) for s in syms}, 'ai_universe'
     return [], {}, 'none'
 
 
 def _portfolio_correlation(lookback: int = 60) -> dict:
     syms, weights, source = _get_holdings()
+    if source == 'none' or not syms:
+        return {'available': False, 'error': '模拟盘暂无持仓', 'source': 'none'}
     if len(syms) < 2:
         return {'available': False, 'error': '持仓不足 2 只', 'source': source}
 
@@ -174,19 +196,11 @@ def _portfolio_correlation(lookback: int = 60) -> dict:
     }
 
 
-# ── 信号 3：板块广度 ────────────────────────────────────────
-def _breadth() -> dict:
-    syms = _ai_universe_symbols()
-    if len(syms) < 10:
-        return {'available': False, 'error': 'AI 池成员不足'}
-    ds = DataStore()
-    start = (date.today() - timedelta(days=160)).strftime('%Y-%m-%d')
+# ── 信号 3 & 4：核心池广度 + 龙头 RS 掉头（单次读盘复用）────
+def _breadth_from_map(syms: list[str], data_map: dict[str, pd.DataFrame]) -> dict:
     a50, a20 = {}, {}
     for s in syms:
-        try:
-            df = ds.get([s], start=start, auto_update=False).get(s)
-        except Exception:
-            df = None
+        df = data_map.get(s)
         if df is None or len(df) < 55:
             continue
         c = df['close']
@@ -218,27 +232,18 @@ def _breadth() -> dict:
     }
 
 
-# ── 信号 4：龙头 RS 掉头 ────────────────────────────────────
-def _leadership_rs() -> dict:
-    syms = _ai_universe_symbols()
-    if len(syms) < 10:
-        return {'available': False, 'error': 'AI 池成员不足'}
-    ds = DataStore()
-    start = (date.today() - timedelta(days=160)).strftime('%Y-%m-%d')
-    try:
-        spy = ds.get(['SPY'], start=start, auto_update=True).get('SPY')
-    except Exception:
-        spy = None
-    if spy is None or len(spy) < 70:
+def _leadership_from_map(
+    syms: list[str],
+    data_map: dict[str, pd.DataFrame],
+    spy_df: pd.DataFrame | None,
+) -> dict:
+    if spy_df is None or len(spy_df) < 70:
         return {'available': False, 'error': '无 SPY 数据'}
-    spc = spy['close']
+    spc = spy_df['close']
 
     rows = []
     for s in syms:
-        try:
-            df = ds.get([s], start=start, auto_update=False).get(s)
-        except Exception:
-            df = None
+        df = data_map.get(s)
         if df is None:
             continue
         m = pd.DataFrame({'c': df['close'], 'spy': spc}).dropna()
@@ -272,38 +277,99 @@ def _leadership_rs() -> dict:
     }
 
 
+def _breadth_and_leadership(auto_update_spy: bool = False) -> tuple[dict, dict]:
+    """单次读取核心指数池本地 Parquet，同时计算市场广度与龙头 RS 掉头。"""
+    syms = _core_index_symbols()
+    if len(syms) < 10:
+        err = {'available': False, 'error': '核心指数池成员不足'}
+        return err, err
+    ds = DataStore()
+    start = (date.today() - timedelta(days=160)).strftime('%Y-%m-%d')
+    data_map = ds.get(syms, start=start, auto_update=False, allow_stale=True)
+    try:
+        spy = ds.get(['SPY'], start=start, auto_update=auto_update_spy, allow_stale=not auto_update_spy).get('SPY')
+    except Exception:
+        spy = None
+    return _breadth_from_map(syms, data_map), _leadership_from_map(syms, data_map, spy)
+
+
+def _breadth() -> dict:
+    b, _ = _breadth_and_leadership(auto_update_spy=False)
+    return b
+
+
+def _leadership_rs(auto_update_spy: bool = False) -> dict:
+    _, l = _breadth_and_leadership(auto_update_spy=auto_update_spy)
+    return l
+
+
 # ── 合成温度 ────────────────────────────────────────────────
+def _compose_thermometer(signals: dict, updated_at: str) -> dict:
+    avail = [
+        signal for key, signal in signals.items()
+        if signal.get('available')
+        and not (key == 'correlation' and signal.get('source') not in ('paper', 'ib'))
+    ]
+    total = sum(s.get('score', 0) for s in avail)
+    max_total = (len(avail) * 2) or 1          # 每信号 0-2，随启用数量动态变化
+    ratio = total / max_total
+
+    if ratio >= 0.5:
+        level, color, advice = 'high', 'red', '多信号共振 → 暂停新增波段仓，复核核心持仓 thesis 与失效条件'
+    elif ratio >= 0.25:
+        level, color, advice = 'mid', 'yellow', '风险信号升温 → 控制新增仓位，按半自动出场纪律观察'
+    else:
+        level, color, advice = 'low', 'green', '风险信号未触发 → 维持既定仓位与半自动出场纪律'
+
+    return {
+        'level': level, 'color': color, 'score': total, 'max_score': max_total,
+        'advice': advice,
+        **signals,
+        'updated_at': updated_at,
+    }
+
+
+def _with_live_correlation(cached: dict) -> dict:
+    """市场维度信号走磁盘缓存，模拟盘持仓相关性每次实时读取本地账本（<10ms）。"""
+    signals = {
+        'vix_term':    cached.get('vix_term') or {'available': False},
+        'correlation': _portfolio_correlation(),
+        'breadth':     cached.get('breadth') or {'available': False},
+        'leadership':  cached.get('leadership') or {'available': False},
+    }
+    return _compose_thermometer(signals, str(cached.get('updated_at') or ''))
+
+
 def get_thermometer(force: bool = False) -> dict:
-    def _build():
+    """返回风险温度计。
+
+    - force=False（页面打开）：优先读取磁盘/内存缓存并实时叠加模拟盘相关性（秒开、零外网请求）；
+      首次无磁盘缓存时纯本地计算一次并落盘。
+    - force=True（手动「全部刷新」或定时任务 `risk_snapshot`）：联网更新 VIX/VIX3M/SPY 并重算落盘。
+    """
+    global _MEM_THERMO
+    cur_mtime = _disk_mtime()
+
+    if not force:
+        if _MEM_THERMO and _MEM_THERMO[0] == cur_mtime and cur_mtime > 0:
+            return _with_live_correlation(_MEM_THERMO[1])
+        disk = _read_disk_cache()
+        if disk:
+            _MEM_THERMO = (cur_mtime, disk)
+            return _with_live_correlation(disk)
+
+    with _LOCK:
+        breadth, leadership = _breadth_and_leadership(auto_update_spy=force)
         signals = {
-            'vix_term':    _vix_term_structure(),
+            'vix_term':    _vix_term_structure(auto_update=force),
             'correlation': _portfolio_correlation(),
-            'breadth':     _breadth(),
-            'leadership':  _leadership_rs(),
+            'breadth':     breadth,
+            'leadership':  leadership,
         }
-        avail = [
-            signal for key, signal in signals.items()
-            if signal.get('available')
-            and not (key == 'correlation' and signal.get('source') != 'ib')
-        ]
-        total = sum(s.get('score', 0) for s in avail)
-        max_total = (len(avail) * 2) or 1          # 每信号 0-2，随启用数量动态变化
-        ratio = total / max_total
-
-        if ratio >= 0.5:
-            level, color, advice = 'high', 'red', '多信号共振 → 暂停新增波段仓，复核核心持仓 thesis 与失效条件'
-        elif ratio >= 0.25:
-            level, color, advice = 'mid', 'yellow', '风险信号升温 → 控制新增仓位，按半自动出场纪律观察'
-        else:
-            level, color, advice = 'low', 'green', '风险信号未触发 → 维持既定仓位与半自动出场纪律'
-
-        return {
-            'level': level, 'color': color, 'score': total, 'max_score': max_total,
-            'advice': advice,
-            **signals,
-            'updated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
-        }
-    return _cached('thermometer', _build, force=force)
+        payload = _compose_thermometer(signals, time.strftime('%Y-%m-%d %H:%M:%S'))
+        _write_disk_cache(payload)
+        _MEM_THERMO = (_disk_mtime(), payload)
+        return payload
 
 
 def _pillar(score: float | None, level: str | None, label: str,
@@ -317,6 +383,178 @@ def _pillar(score: float | None, level: str | None, label: str,
     }
 
 
+def _parse_fear_greed_payload(payload: dict) -> dict:
+    """解析 CNN Fear & Greed Index 官方 JSON（含历史对照与近 90 日曲线）。"""
+    fg = payload.get('fear_and_greed') if isinstance(payload, dict) else None
+    if not isinstance(fg, dict):
+        raise ValueError('CNN 指数数据格式异常')
+    score = fg.get('score')
+    rating = str(fg.get('rating') or '').strip().lower()
+    ts = fg.get('timestamp')
+    if (
+        not isinstance(score, (int, float))
+        or not np.isfinite(float(score))
+        or float(score) < 0
+        or float(score) > 100
+        or rating not in _FEAR_GREED_LABELS
+        or not isinstance(ts, str)
+        or not ts
+    ):
+        raise ValueError('CNN 指数数据字段无效')
+
+    def _opt_num(val) -> float | None:
+        if isinstance(val, (int, float)) and np.isfinite(float(val)):
+            return round(float(val), 1)
+        return None
+
+    def _rating_for(val: float | None) -> str | None:
+        if val is None:
+            return None
+        if val < 25:
+            return 'extreme fear'
+        if val < 45:
+            return 'fear'
+        if val <= 55:
+            return 'neutral'
+        if val <= 75:
+            return 'greed'
+        return 'extreme greed'
+
+    hist_raw = (payload.get('fear_and_greed_historical') or {}).get('data') or []
+    history: list[dict] = []
+    seen_dates: dict[str, dict] = {}
+    for pt in hist_raw:
+        if not isinstance(pt, dict):
+            continue
+        x_ms = pt.get('x')
+        y_val = pt.get('y')
+        if not isinstance(x_ms, (int, float)) or not isinstance(y_val, (int, float)):
+            continue
+        if not (np.isfinite(float(x_ms)) and np.isfinite(float(y_val))):
+            continue
+        d_str = datetime.fromtimestamp(float(x_ms) / 1000.0, tz=timezone.utc).strftime('%Y-%m-%d')
+        pt_rating = str(pt.get('rating') or _rating_for(float(y_val)) or 'neutral').lower()
+        seen_dates[d_str] = {
+            'date': d_str,
+            'score': round(float(y_val), 1),
+            'rating': pt_rating,
+            'label': _FEAR_GREED_LABELS.get(pt_rating, pt_rating),
+        }
+    if seen_dates:
+        history = [seen_dates[k] for k in sorted(seen_dates.keys())[-90:]]
+
+    prev_close = _opt_num(fg.get('previous_close'))
+    prev_1w = _opt_num(fg.get('previous_1_week'))
+    prev_1m = _opt_num(fg.get('previous_1_month'))
+    prev_1y = _opt_num(fg.get('previous_1_year'))
+
+    return {
+        'available': True,
+        'score': round(float(score), 1),
+        'rating': rating,
+        'label': _FEAR_GREED_LABELS[rating],
+        'timestamp': ts,
+        'previous_close': prev_close,
+        'previous_close_label': _FEAR_GREED_LABELS.get(_rating_for(prev_close) or '', ''),
+        'previous_1_week': prev_1w,
+        'previous_1_week_label': _FEAR_GREED_LABELS.get(_rating_for(prev_1w) or '', ''),
+        'previous_1_month': prev_1m,
+        'previous_1_month_label': _FEAR_GREED_LABELS.get(_rating_for(prev_1m) or '', ''),
+        'previous_1_year': prev_1y,
+        'previous_1_year_label': _FEAR_GREED_LABELS.get(_rating_for(prev_1y) or '', ''),
+        'history': history,
+        'source': 'CNN',
+        'source_url': 'https://www.cnn.com/markets/fear-and-greed',
+        'is_stale': False,
+        'updated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+    }
+
+
+def _fg_disk_mtime() -> float:
+    try:
+        return _FEAR_GREED_CACHE_FILE.stat().st_mtime if _FEAR_GREED_CACHE_FILE.exists() else 0.0
+    except Exception:
+        return 0.0
+
+
+def _read_fg_cache() -> dict | None:
+    try:
+        raw = json.loads(_FEAR_GREED_CACHE_FILE.read_text(encoding='utf-8'))
+        if isinstance(raw, dict) and raw.get('available'):
+            return raw
+    except Exception:
+        pass
+    return None
+
+
+def _write_fg_cache(payload: dict) -> None:
+    try:
+        _FEAR_GREED_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _FEAR_GREED_CACHE_FILE.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        tmp.replace(_FEAR_GREED_CACHE_FILE)
+    except Exception:
+        pass
+
+
+def get_fear_greed(force: bool = False) -> dict:
+    """获取 CNN 美股 Fear & Greed Index。
+
+    - force=False（页面打开）：严格只读本地磁盘/内存缓存秒开，绝不阻塞联网；
+    - force=True（手动刷新或 `risk_snapshot` 定时任务）：联网拉取 CNN 官方数据并落盘。
+    """
+    global _MEM_FEAR_GREED
+    cur_mtime = _fg_disk_mtime()
+
+    if not force:
+        if _MEM_FEAR_GREED and _MEM_FEAR_GREED[0] == cur_mtime and cur_mtime > 0:
+            return _MEM_FEAR_GREED[1]
+        disk = _read_fg_cache()
+        if disk:
+            _MEM_FEAR_GREED = (cur_mtime, disk)
+            return disk
+        return {
+            'available': False,
+            'error': '尚未获取情绪快照，请前往「任务调度」运行「风险快照预热」',
+            'source': 'CNN',
+            'source_url': 'https://www.cnn.com/markets/fear-and-greed',
+        }
+
+    disk = _read_fg_cache()
+    with _FG_LOCK:
+        try:
+            import requests
+
+            resp = requests.get(
+                _CNN_FEAR_GREED_URL,
+                headers={
+                    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+                    'Origin': 'https://www.cnn.com',
+                    'Referer': 'https://www.cnn.com/markets/fear-and-greed',
+                    'Accept': 'application/json',
+                },
+                timeout=10,
+            )
+            resp.raise_for_status()
+            parsed = _parse_fear_greed_payload(resp.json())
+            _write_fg_cache(parsed)
+            _MEM_FEAR_GREED = (_fg_disk_mtime(), parsed)
+            return parsed
+        except Exception as exc:
+            if disk:
+                fallback = dict(disk)
+                fallback['is_stale'] = True
+                fallback['stale_reason'] = f'本次刷新失败：{exc}'
+                _MEM_FEAR_GREED = (_fg_disk_mtime(), fallback)
+                return fallback
+            return {
+                'available': False,
+                'error': f'CNN 数据暂不可用：{exc}',
+                'source': 'CNN',
+                'source_url': 'https://www.cnn.com/markets/fear-and-greed',
+            }
+
+
 def get_dashboard(force: bool = False) -> dict:
     """统一风险驾驶舱。
 
@@ -327,6 +565,7 @@ def get_dashboard(force: bool = False) -> dict:
 
     thermometer = get_thermometer(force=force)
     leverage = leverage_monitor_svc.get_dashboard(force=force)
+    fear_greed = get_fear_greed(force=force)
 
     market_parts = [
         thermometer.get('vix_term') or {},
@@ -344,8 +583,7 @@ def get_dashboard(force: bool = False) -> dict:
     )
 
     corr = thermometer.get('correlation') or {}
-    # AI 关注池只是 IB 离线时的板块代理，不能代表真实组合，也不得升级综合灯号。
-    portfolio_available = bool(corr.get('available')) and corr.get('source') == 'ib'
+    portfolio_available = bool(corr.get('available')) and corr.get('source') in ('paper', 'ib')
     portfolio_score = float(corr.get('score') or 0) * 50 if portfolio_available else None
     portfolio_level = (
         'high' if portfolio_score is not None and portfolio_score >= 100
@@ -372,18 +610,14 @@ def get_dashboard(force: bool = False) -> dict:
             detail=(
                 f"平均相关 {corr.get('avg_corr')} · 有效持仓 {corr.get('enb_corr')}/{corr.get('n')}"
                 if portfolio_available
-                else (
-                    f"IB 离线；AI 关注池代理 {corr.get('n')} 只（不计入综合灯号）"
-                    if corr.get('source') == 'ai_universe' and corr.get('available')
-                    else str(corr.get('error') or '组合数据不可用')
-                )
+                else str(corr.get('error') or '模拟盘暂无持仓')
             ),
         ),
         'leverage': _pillar(
             leverage_score, leverage_level, '杠杆压力',
             available=leverage_available,
             detail=(
-                f"主导市场 {lev_summary.get('dominant_market') or '—'}"
+                f"美股 · {lev_summary.get('state_label') or lev_summary.get('dominant_market') or 'US'}"
                 if leverage_available else '杠杆行情不可用'
             ),
         ),
@@ -451,6 +685,57 @@ def get_dashboard(force: bool = False) -> dict:
         },
         'thermometer': thermometer,
         'leverage': leverage,
+        'fear_greed': fear_greed,
         'automated_action': False,
         'methodology_version': '1.0',
     }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='风险监控快照预热（风险温度计 + 美股杠杆压力 + Fear & Greed）')
+    parser.add_argument('--refresh', action='store_true', default=True,
+                        help='强制联网刷新并落盘风险温度计、美股杠杆压力与市场情绪缓存')
+    parser.add_argument('--refresh-finra', action='store_true',
+                        help='同时强制重新下载 FINRA 月度融资余额（默认 7 天内复用本地缓存）')
+    args = parser.parse_args(argv)
+
+    from web.services import leverage_monitor_svc
+
+    t0 = time.monotonic()
+    print('[风险快照预热] 开始刷新风险温度计（VIX/VIX3M/SPY + 市场广度 + 龙头RS + 模拟盘相关性）...', flush=True)
+    thermo = get_thermometer(force=True)
+    t1 = time.monotonic()
+    print(
+        f'  温度计完成：等级={thermo.get("level")} ({thermo.get("score")}/{thermo.get("max_score")}) · '
+        f'耗时 {t1 - t0:.1f}s',
+        flush=True,
+    )
+
+    print('[风险快照预热] 开始刷新 CNN Fear & Greed Index（美股市场情绪）...', flush=True)
+    fg = get_fear_greed(force=True)
+    t_fg = time.monotonic()
+    if fg.get('available'):
+        print(
+            f'  市场情绪完成：{fg.get("score")}/100 ({fg.get("label")}) · 耗时 {t_fg - t1:.1f}s',
+            flush=True,
+        )
+    else:
+        print(f'  市场情绪获取失败：{fg.get("error")} · 耗时 {t_fg - t1:.1f}s', flush=True)
+
+    print('[风险快照预热] 开始刷新美股杠杆压力（35只杠杆/基准ETF + FINRA融资余额）...', flush=True)
+    lev = leverage_monitor_svc.get_dashboard(force=True, force_finra=bool(args.refresh_finra))
+    t2 = time.monotonic()
+    avail_cnt = sum(1 for p in (lev.get('products') or []) if p.get('available'))
+    total_cnt = len(lev.get('products') or [])
+    state_label = (lev.get('summary') or {}).get('state_label') or '—'
+    print(
+        f'  杠杆压力完成：状态={state_label} · 可用产品={avail_cnt}/{total_cnt} · '
+        f'stale={bool(lev.get("is_stale"))} · 耗时 {t2 - t_fg:.1f}s',
+        flush=True,
+    )
+    print(f'[风险快照预热] 全部完成，总耗时 {t2 - t0:.1f}s', flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

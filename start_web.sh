@@ -1,5 +1,5 @@
 #!/bin/bash
-# 启动 QuanTrading Web UI
+# 启动或平滑重启 QuanTrading Web UI（若服务已在运行会自动先停再启）
 # 用法：./start_web.sh [--dev]
 
 set -u
@@ -12,6 +12,14 @@ if ! command -v "${UV_BIN}" >/dev/null 2>&1; then
 fi
 
 PNPM_BIN="${PNPM_BIN:-pnpm}"
+DEV_MODE=0
+if [ "${1:-}" = "--dev" ]; then
+    DEV_MODE=1
+    if ! command -v "${PNPM_BIN}" >/dev/null 2>&1; then
+        echo "未找到 pnpm，请先安装 pnpm 或设置 PNPM_BIN"
+        exit 1
+    fi
+fi
 
 is_running() {
     kill -0 "$1" 2>/dev/null
@@ -21,38 +29,38 @@ port_pids() {
     lsof -ti:"$1" 2>/dev/null || true
 }
 
-# 检查是否已经在运行。使用 kill -0，不依赖受限环境中的 ps。
-if [ -f .web.pid ]; then
-    OLD_PID=$(cat .web.pid)
-    if [ -n "${OLD_PID}" ] && is_running "${OLD_PID}"; then
-        echo "服务已在运行中 (PID: ${OLD_PID})，请先执行 ./stop_web.sh"
-        exit 1
-    fi
-    rm -f .web.pid
-fi
-
-# PID 文件丢失时也不要重复占用项目自己的端口。
-for PORT in 3001; do
-    PIDS=$(port_pids "${PORT}")
-    if [ -n "${PIDS}" ]; then
-        echo "端口 ${PORT} 已被占用 (PID: ${PIDS})，请先执行 ./stop_web.sh 或检查占用进程"
-        exit 1
-    fi
-done
-if [ "${1:-}" = "--dev" ]; then
-    if ! command -v "${PNPM_BIN}" >/dev/null 2>&1; then
-        echo "未找到 pnpm，请先安装 pnpm 或设置 PNPM_BIN"
-        exit 1
-    fi
-    PIDS=$(port_pids 5178)
-    if [ -n "${PIDS}" ]; then
-        echo "端口 5178 已被占用 (PID: ${PIDS})，请先执行 ./stop_web.sh 或检查占用进程"
-        exit 1
-    fi
-fi
-
-# 自我脱离终端：首次调用时用 nohup 重启自身后退出，使服务真正后台常驻。
+# 自我脱离终端：首次调用时若已有实例在运行则先平滑停止，再用 nohup 后台启动自身。
 if [ -z "${__WEB_DAEMONIZED:-}" ]; then
+    NEED_STOP=0
+    if [ -f .web.pid ]; then
+        OLD_PID=$(cat .web.pid)
+        if [ -n "${OLD_PID}" ] && is_running "${OLD_PID}"; then
+            NEED_STOP=1
+        else
+            rm -f .web.pid
+        fi
+    fi
+
+    if [ -n "$(port_pids 3001)" ]; then
+        NEED_STOP=1
+    fi
+    if [ "${DEV_MODE}" -eq 1 ] && [ -n "$(port_pids 5178)" ]; then
+        NEED_STOP=1
+    fi
+
+    if [ "${NEED_STOP}" -eq 1 ]; then
+        echo "检测到 Web 服务已在运行，正在自动重启..."
+        ./stop_web.sh
+        # 停止后再确认端口已完全释放
+        for PORT in 3001 $([ "${DEV_MODE}" -eq 1 ] && echo 5178); do
+            REMAINING=$(port_pids "${PORT}")
+            if [ -n "${REMAINING}" ]; then
+                echo "端口 ${PORT} 仍被占用 (PID: ${REMAINING})，无法完成重启，请手动检查"
+                exit 1
+            fi
+        done
+    fi
+
     export __WEB_DAEMONIZED=1
     nohup "$0" "$@" > web_session.log 2>&1 < /dev/null &
     DAEMON_PID=$!
@@ -72,13 +80,13 @@ if [ -z "${__WEB_DAEMONIZED:-}" ]; then
 
     if [ "${READY}" -eq 1 ]; then
         echo "服务已后台启动 (wrapper PID: ${DAEMON_PID})，日志：web_session.log"
-        if [ "${1:-}" = "--dev" ]; then
+        if [ "${DEV_MODE}" -eq 1 ]; then
             echo "  前端 UI:  http://localhost:5178  (代理 /api → 3001)"
             echo "  后端 API: http://127.0.0.1:3001"
         else
             echo "  地址：http://127.0.0.1:3001"
         fi
-        echo "停止：./stop_web.sh"
+        echo "停止：./stop_web.sh（重启直接再次执行 ./start_web.sh）"
         exit 0
     fi
 

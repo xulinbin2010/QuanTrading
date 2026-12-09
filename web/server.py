@@ -43,31 +43,22 @@ if not any(getattr(h, '_qt_tag', None) == _QT_LOG_TAG for h in logging.root.hand
     # root logger 兜底：propagate=True 的模块都会写入 server.log
     logging.root.addHandler(_file_handler)
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from contextlib import asynccontextmanager
 
-from web.api.portfolio  import router as portfolio_router
-from web.api.factors    import router as factors_router
-from web.api.backtest   import router as backtest_router
-from web.api.scheduler  import router as scheduler_router
-from web.api.config     import router as config_router
-from web.api.watchlist  import router as watchlist_router
-from web.api.screener   import router as screener_router
-from web.api.comparison  import router as comparison_router
-from web.api.ai_tracker  import router as ai_tracker_router
+from web.api.paper_portfolio import router as paper_portfolio_router
+from web.api.factors         import router as factors_router
+from web.api.backtest        import router as backtest_router
+from web.api.scheduler       import router as scheduler_router
+from web.api.config          import router as config_router
+from web.api.comparison      import router as comparison_router
 from web.api.single_backtest import router as single_backtest_router
-from web.api.astock import router as astock_router
-from web.api.astock_trade import router as astock_trade_router
-from web.api.risk import router as risk_router
-from web.api.premarket import router as premarket_router
-from web.api.account_doctor import router as account_doctor_router
-from web.api.exits import router as exits_router
-from web.api.intel import router as intel_router
-from web.api.social import router as social_router
-from web.api.leverage import router as leverage_router
+from web.api.risk            import router as risk_router
+from web.api.leverage        import router as leverage_router
+from web.api.cn              import router as cn_router
 
 
 @asynccontextmanager
@@ -109,25 +100,16 @@ app.add_middleware(
 )
 
 # API 路由
-app.include_router(portfolio_router)
+app.include_router(paper_portfolio_router)
 app.include_router(factors_router)
 app.include_router(backtest_router)
 app.include_router(scheduler_router)
 app.include_router(config_router)
-app.include_router(watchlist_router)
-app.include_router(screener_router)
 app.include_router(comparison_router)
-app.include_router(ai_tracker_router)
 app.include_router(single_backtest_router)
-app.include_router(astock_router)
-app.include_router(astock_trade_router)
 app.include_router(risk_router)
-app.include_router(premarket_router)
-app.include_router(account_doctor_router)
-app.include_router(exits_router)
-app.include_router(intel_router)
-app.include_router(social_router)
 app.include_router(leverage_router)
+app.include_router(cn_router)
 
 
 @app.get('/api/health')
@@ -143,6 +125,8 @@ if os.path.isdir(_dist):
     @app.get('/{full_path:path}', include_in_schema=False)
     def spa_fallback(full_path: str):
         """dist 根目录下的静态文件直接返回，其余返回 index.html（SPA 路由）"""
+        if full_path == 'api' or full_path.startswith('api/'):
+            raise HTTPException(status_code=404, detail=f'API endpoint not found: /{full_path}')
         candidate = os.path.join(_dist, full_path)
         if full_path and os.path.isfile(candidate):
             return FileResponse(candidate)

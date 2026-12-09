@@ -2,16 +2,22 @@ import { useState, useCallback, useRef, useEffect } from 'react'
 import ReactECharts from 'echarts-for-react'
 import { getComparison } from '../api/client'
 import DatePicker, { dateToStr } from '../components/DatePicker'
+import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import SymbolLink from '../components/SymbolLink'
 
-// ── 预设对比组合（内置，不可删除）─────────────────────────
+const COMPARE_RULES = [
+  '收益曲线以所选起始日前最近交易日收盘价为基准（归一化为 0%），直观对比多只正股或宽基指数的累计涨跌幅。',
+  '业绩表同步输出年化收益、最大回撤、Sharpe 比率、年化波动率及日收益率相关系数矩阵；点击代码可弹 K 线详情。',
+  '数据来源：本地 Parquet / yfinance 复权日线（不涉及杠杆 ETF 与期权）。',
+]
+
+// ── 预设对比组合（内置，不可删除，均为纯正股或宽基指数）────────
 const BUILTIN_PRESETS = [
-  { label: 'NVDA vs NVDL (2x)', symbols: 'NVDA,NVDL,SPY' },
-  { label: 'TSLA vs TSLL (2x)', symbols: 'TSLA,TSLL,SPY' },
-  { label: 'QQQ vs QLD (2x)', symbols: 'QQQ,QLD' },
-  { label: 'SPY vs SSO (2x)', symbols: 'SPY,SSO' },
-  { label: 'AAPL vs AAPU (2x)', symbols: 'AAPL,AAPU,SPY' },
-  { label: 'MU vs MUU (2x)', symbols: 'MU,MUU,SPY' },
+  { label: '科技龙头', symbols: 'NVDA,AAPL,MSFT,SPY' },
+  { label: '半导体对比', symbols: 'NVDA,AVGO,AMD,TSM,SPY' },
+  { label: '云与互联网', symbols: 'MSFT,AMZN,GOOGL,META,SPY' },
+  { label: '三大宽基指数', symbols: 'SPY,QQQ,IWM' },
+  { label: '高弹性成长', symbols: 'NVDA,TSLA,MU,SPY' },
 ]
 
 // ── 自定义组合持久化（localStorage）───────────────────────
@@ -57,7 +63,21 @@ function pctColor(v: number) {
 // ── 收益曲线图 ─────────────────────────────────────────────
 type Series = { symbol: string; color: string; data: { date: string; value: number }[] }
 
+function useChartTheme() {
+  const get = () => document.documentElement.classList.contains('dark')
+  const [isDark, setIsDark] = useState<boolean>(get)
+  useEffect(() => {
+    const obs = new MutationObserver(() => setIsDark(get()))
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+    return () => obs.disconnect()
+  }, [])
+  return isDark
+    ? { tooltipBg: '#1e293b', tooltipBorder: '#334155', tooltipText: '#e2e8f0', legend: '#94a3b8', axis: '#94a3b8', line: '#334155', grid: '#1e293b' }
+    : { tooltipBg: '#ffffff', tooltipBorder: '#cbd5e1', tooltipText: '#1a2636', legend: '#475569', axis: '#475569', line: '#cbd5e1', grid: '#e2e8f0' }
+}
+
 function ReturnChart({ series }: { series: Series[] }) {
+  const ct = useChartTheme()
   if (!series.length) return null
 
   const allDates = series[0].data.map(d => d.date)
@@ -76,9 +96,9 @@ function ReturnChart({ series }: { series: Series[] }) {
     backgroundColor: 'transparent',
     tooltip: {
       trigger: 'axis',
-      backgroundColor: '#1e293b',
-      borderColor: '#334155',
-      textStyle: { color: '#e2e8f0', fontSize: 12 },
+      backgroundColor: ct.tooltipBg,
+      borderColor: ct.tooltipBorder,
+      textStyle: { color: ct.tooltipText, fontSize: 12 },
       formatter: (params: any[]) => {
         const date = params[0]?.axisValue ?? ''
         const lines = params.map((p: any) =>
@@ -89,7 +109,7 @@ function ReturnChart({ series }: { series: Series[] }) {
     },
     legend: {
       data: series.map(s => s.symbol),
-      textStyle: { color: '#94a3b8', fontSize: 12 },
+      textStyle: { color: ct.legend, fontSize: 12 },
       top: 4,
     },
     grid: { left: 60, right: 24, top: 36, bottom: 40 },
@@ -97,27 +117,27 @@ function ReturnChart({ series }: { series: Series[] }) {
       type: 'category',
       data: allDates,
       axisLabel: {
-        color: '#64748b',
+        color: ct.axis,
         fontSize: 10,
         interval: Math.floor(allDates.length / 8),
         formatter: (v: string) => v.slice(0, 7),
       },
-      axisLine: { lineStyle: { color: '#334155' } },
-      axisTick: { lineStyle: { color: '#334155' } },
+      axisLine: { lineStyle: { color: ct.line } },
+      axisTick: { lineStyle: { color: ct.line } },
     },
     yAxis: {
       axisLabel: {
-        color: '#64748b',
+        color: ct.axis,
         fontSize: 10,
         formatter: (v: number) => (v >= 0 ? '+' : '') + v + '%',
       },
-      splitLine: { lineStyle: { color: '#1e293b' } },
+      splitLine: { lineStyle: { color: ct.grid } },
       axisLine: { show: false },
     },
     series: echartSeries,
   }
 
-  return <ReactECharts option={option} style={{ height: 340 }} />
+  return <ReactECharts option={option} style={{ height: 340 }} notMerge />
 }
 
 // ── 相关系数矩阵 ───────────────────────────────────────────
@@ -156,7 +176,7 @@ function CorrMatrix({ matrix }: { matrix: { symbols: string[]; values: number[][
 
 // ── 主页面 ─────────────────────────────────────────────────
 export default function Comparison() {
-  const [symbols, setSymbols] = useState('NVDA,NVDL,SPY')
+  const [symbols, setSymbols] = useState('NVDA,AAPL,MSFT,SPY')
   const [startDate, setStartDate] = useState(startOfYear())
   const [activeDatePreset, setActiveDatePreset] = useState('YTD')
   const [loading, setLoading] = useState(false)
@@ -229,8 +249,11 @@ export default function Comparison() {
     <div className="space-y-4">
       {/* 标题 */}
       <div>
-        <h1 className="text-lg font-semibold text-slate-200">收益对比</h1>
-        <p className="text-xs text-slate-500 mt-0.5">对比正股与 2X 杠杆 ETF 的历史累计收益曲线</p>
+        <div className="flex items-center gap-2">
+          <h1 className="text-lg font-semibold text-slate-200">股票对比</h1>
+          <PageRuleTip title="股票对比规则" items={COMPARE_RULES} />
+        </div>
+        <p className="text-xs text-slate-400 mt-0.5">对比多只美股或宽基指数的累计收益率、最大回撤与日收益相关性</p>
       </div>
 
       {/* 控制区 */}
@@ -306,7 +329,7 @@ export default function Comparison() {
               value={symbols}
               onChange={e => setSymbols(e.target.value.toUpperCase())}
               onKeyDown={e => e.key === 'Enter' && run()}
-              placeholder="NVDA,NVDL,SPY"
+              placeholder="NVDA,AAPL,MSFT,SPY"
               className="w-full bg-slate-700 border border-slate-600 rounded px-3 py-1.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
             />
           </div>
@@ -380,8 +403,8 @@ export default function Comparison() {
 
       {/* 无数据提示 */}
       {result?.missing?.length > 0 && (
-        <div className="bg-yellow-900/20 border border-yellow-700/50 rounded-lg px-4 py-2 text-yellow-400 text-xs">
-          以下代码无数据：{result.missing.join('、')}（杠杆 ETF 可能尚未上市或代码有误）
+        <div className="bg-amber-900/30 border border-amber-700/60 rounded-lg px-4 py-2 text-amber-300 text-xs">
+          以下代码无数据：{result.missing.join('、')}（所选区间尚未上市或代码有误）
         </div>
       )}
 
@@ -422,9 +445,21 @@ export default function Comparison() {
                     <th className="text-right py-2 px-4 font-medium">基准日 / 价格</th>
                     <th className="text-right py-2 px-4 font-medium">总收益</th>
                     <th className="text-right py-2 px-4 font-medium">年化收益</th>
-                    <th className="text-right py-2 px-4 font-medium">最大回撤</th>
-                    <th className="text-right py-2 px-4 font-medium">Sharpe</th>
-                    <th className="text-right py-2 px-4 font-medium">年化波动率</th>
+                    <th className="text-right py-2 px-4 font-medium">
+                      <HoverTip title="最大回撤" body="对比区间内从阶段最高收盘价跌至后续最低点的最大幅度，衡量极端下行风险。" align="right">
+                        <span className="inline-flex items-center cursor-help">最大回撤<TipHintIcon /></span>
+                      </HoverTip>
+                    </th>
+                    <th className="text-right py-2 px-4 font-medium">
+                      <HoverTip title="Sharpe 比率" body="年化超额收益除以年化波动率，数值越高代表单位波动换取的收益效率越好（通常 > 1.0 较优）。" align="right">
+                        <span className="inline-flex items-center cursor-help">Sharpe<TipHintIcon /></span>
+                      </HoverTip>
+                    </th>
+                    <th className="text-right py-2 px-4 font-medium">
+                      <HoverTip title="年化波动率" body="日收益率标准差 × √252，反映标的在区间内的价格震荡剧烈程度。" align="right">
+                        <span className="inline-flex items-center cursor-help">年化波动率<TipHintIcon /></span>
+                      </HoverTip>
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -468,13 +503,6 @@ export default function Comparison() {
               <CorrMatrix matrix={result.corr_matrix} />
             </div>
           )}
-
-          {/* 说明 */}
-          <div className="bg-slate-800/50 rounded-lg p-3 border border-slate-700/50 text-sm text-slate-400 space-y-1">
-            <div>· 收益曲线以对比区间第一个共同交易日为基准（归一化为 0%），展示累计收益率变化</div>
-            <div>· 杠杆 ETF 因每日再平衡（复利磨损），长期收益未必恰好是正股的 2 倍；震荡市中实际表现可能更差</div>
-            <div>· 数据来源：yfinance，已做复权调整</div>
-          </div>
         </>
       )}
     </div>

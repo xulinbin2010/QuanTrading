@@ -1,6 +1,6 @@
 """
 股票池管理。优先从 Wikipedia 拉最新成分股，失败则用内置列表。
-支持：S&P 500 / NASDAQ-100 / S&P500+NDX合并池
+支持：S&P 500 / NASDAQ-100 / Russell 2000 / 双池和三池合并 / AI池
 """
 import io
 import os
@@ -11,6 +11,31 @@ import pandas as pd
 import yfinance as yf
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+# ── 不可交易参考符号（仅作市场参考参数，禁止选股/回测/模拟/下单）────────
+NON_TRADABLE_SYMBOLS: frozenset[str] = frozenset({
+    '^VIX', 'VIX',
+    '^VIX3M', 'VIX3M',
+    '^VIX9D', 'VIX9D',
+    '^VIX6M', 'VIX6M',
+    '^VVIX', 'VVIX',
+})
+
+
+def is_non_tradable_symbol(symbol: str | None) -> bool:
+    """判断符号是否为不可交易的参考指数（如 VIX 及所有 ^ 开头指数）。"""
+    if symbol is None:
+        return True
+    s = str(symbol).strip().upper()
+    if not s:
+        return True
+    return s.startswith('^') or s in NON_TRADABLE_SYMBOLS
+
+
+def filter_tradable_symbols(symbols: list[str] | tuple[str, ...]) -> list[str]:
+    """过滤不可交易参考符号，保留原有顺序。"""
+    return [s for s in symbols if not is_non_tradable_symbol(s)]
+
 
 # ── 内置 S&P 500 列表 ─────────────────────────────────────────────
 _BUILTIN_SP500 = [
@@ -59,23 +84,41 @@ _NDX_SOURCE_META: dict[str, str | int | None] = {
 }
 
 
+_SOURCE_META: dict[str, dict] = {}
+
+
 # ── 公共获取函数 ──────────────────────────────────────────────────
 
-def get_sp500_tickers(extra: list[str] = None) -> list[str]:
+def get_sp500_tickers(extra: list[str] = None, local_only: bool = False) -> list[str]:
+    if local_only:
+        cached = _load_universe_cache('sp500', quiet=True)
+        if cached:
+            return _append_extra(cached, extra)
     # Wikipedia 优先：iShares 官网 2026-07 起对 CSV 端点上了 JS bot 防护，
     # requests 直接抓取只会拿到 HTML 挑战页，IVV 降级为兜底。
-    tickers = (_try_wikipedia(
-                   url='https://en.wikipedia.org/wiki/List_of_S%26P_500_companies',
-                   table_id='constituents',
-                   col='Symbol',
-                   label='S&P 500',
-               )
-               or _try_ivv_holdings()
-               or list(_BUILTIN_SP500))
+    tickers = _try_wikipedia(
+        url='https://en.wikipedia.org/wiki/List_of_S%26P_500_companies',
+        table_id='constituents', col='Symbol', label='S&P 500')
+    source = 'wikipedia'
+    if not tickers:
+        tickers = _try_ivv_holdings()
+        source = 'ishares_ivv'
+    if tickers:
+        _save_universe_cache('sp500', tickers, source)
+    else:
+        tickers = _load_universe_cache('sp500')
+    if not tickers:
+        tickers = list(_BUILTIN_SP500)
+        _SOURCE_META['sp500'] = {'source': 'builtin_stale', 'as_of': None, 'cached': True, 'count': len(tickers)}
     return _append_extra(tickers, extra)
 
 
-def get_nasdaq100_tickers(extra: list[str] = None) -> list[str]:
+def get_nasdaq100_tickers(extra: list[str] = None, local_only: bool = False) -> list[str]:
+    if local_only:
+        cached = _load_universe_cache('nasdaq100', quiet=True)
+        if cached:
+            _set_ndx_source_meta('local_cache', None, len(cached))
+            return _append_extra(cached, extra)
     tickers = _try_nasdaq100_official()
     if not tickers:
         tickers = _try_wikipedia(
@@ -86,7 +129,7 @@ def get_nasdaq100_tickers(extra: list[str] = None) -> list[str]:
         )
         if tickers:
             _set_ndx_source_meta('wikipedia', None, len(tickers))
-            _save_universe_cache('nasdaq100', tickers)
+            _save_universe_cache('nasdaq100', tickers, 'wikipedia')
     if not tickers:
         tickers = _load_universe_cache('nasdaq100')
         if tickers:
@@ -94,7 +137,7 @@ def get_nasdaq100_tickers(extra: list[str] = None) -> list[str]:
     if not tickers:
         tickers = list(_BUILTIN_NDX)
         _set_ndx_source_meta('builtin_stale', None, len(tickers))
-        print(f"  [警告] NASDAQ-100 使用陈旧内置名单（{len(tickers)} 只）")
+        _SOURCE_META['nasdaq100'] = {'source': 'builtin_stale', 'as_of': None, 'cached': True, 'count': len(tickers)}
     return _append_extra(tickers, extra)
 
 
@@ -195,66 +238,132 @@ def _reprice_with_local(sym: str, d: dict) -> dict:
     return out
 
 
-def get_stock_info(symbols: list[str]) -> dict[str, dict]:
+def _load_stock_info_cache(ignore_ttl: bool = False) -> dict[str, dict]:
+    cache_path = os.path.normpath(_STOCK_INFO_CACHE)
+    if not os.path.exists(cache_path):
+        return {}
+    try:
+        with open(cache_path, 'rb') as f:
+            stored = pickle.load(f)
+        if ignore_ttl or datetime.now() - stored.get('_time', datetime.min) < _STOCK_INFO_TTL:
+            return stored.get('data', {}) or {}
+    except Exception:
+        pass
+    return {}
+
+
+def get_stock_info(symbols: list[str], local_only: bool = False) -> dict[str, dict]:
     """
     返回 {symbol: {'market_cap_b': float, 'industry': str, 'sector': str, ...}}
     market_cap_b 单位：十亿美元（Billion USD）
 
     结果本地缓存 1 天（.stock_info_cache.pkl），字段不完整的旧条目自动补刷。
+    local_only=True 时只读本地缓存（忽略 TTL，零网络请求）。
     并发请求（max_workers=20），500 只约 30s，比串行快 20x。
     """
-    cache = {}
     cache_path = os.path.normpath(_STOCK_INFO_CACHE)
-    if os.path.exists(cache_path):
-        try:
-            with open(cache_path, 'rb') as f:
-                stored = pickle.load(f)
-            if datetime.now() - stored.get('_time', datetime.min) < _STOCK_INFO_TTL:
-                cache = stored.get('data', {})
-        except Exception:
-            pass
+    cache = _load_stock_info_cache(ignore_ttl=local_only)
 
-    need = [s for s in symbols
-            if s not in cache
-            or not _STOCK_INFO_FIELDS.issubset(cache[s].keys())
-            or (cache[s].get('industry') is None and cache[s].get('sector') is None)]
-    if need:
-        print(f"  [信息] 并发查询 {len(need)} 只股票市值/行业（max_workers=20）...")
-        with ThreadPoolExecutor(max_workers=20) as ex:
-            futs = {ex.submit(_fetch_one_info, s): s for s in need}
-            for fut in as_completed(futs):
-                sym, data = fut.result()
-                cache[sym] = data
-        try:
-            with open(cache_path, 'wb') as f:
-                pickle.dump({'_time': datetime.now(), 'data': cache}, f)
-        except Exception:
-            pass
+    if not local_only:
+        need = [s for s in symbols
+                if s not in cache
+                or not _STOCK_INFO_FIELDS.issubset(cache[s].keys())
+                or (cache[s].get('industry') is None and cache[s].get('sector') is None)]
+        if need:
+            print(f"  [信息] 并发查询 {len(need)} 只股票市值/行业（max_workers=20）...")
+            with ThreadPoolExecutor(max_workers=20) as ex:
+                futs = {ex.submit(_fetch_one_info, s): s for s in need}
+                for fut in as_completed(futs):
+                    sym, data = fut.result()
+                    cache[sym] = data
+            try:
+                with open(cache_path, 'wb') as f:
+                    pickle.dump({'_time': datetime.now(), 'data': cache}, f)
+            except Exception:
+                pass
 
     # 市值/PE/PB/PS 用本地最新价重算，确保与 parquet 价格同源（缓存只存慢变量）
     return {s: _reprice_with_local(s, cache[s]) for s in symbols if s in cache}
 
 
-def get_sp500_ndx_tickers(extra: list[str] = None) -> list[str]:
+def refresh_missing_stock_info(symbols: list[str], max_fetch: int = 80) -> int:
+    """仅补齐本地 .stock_info_cache.pkl 中完全缺失或字段不全的标的（最多 max_fetch 只）。"""
+    cache_path = os.path.normpath(_STOCK_INFO_CACHE)
+    cache = _load_stock_info_cache(ignore_ttl=True)
+    need = [
+        s for s in symbols
+        if s not in cache or not _STOCK_INFO_FIELDS.issubset(cache[s].keys())
+    ][:max(0, int(max_fetch))]
+    if not need:
+        return 0
+    with ThreadPoolExecutor(max_workers=20) as ex:
+        futs = {ex.submit(_fetch_one_info, s): s for s in need}
+        for fut in as_completed(futs):
+            sym, data = fut.result()
+            cache[sym] = data
+    try:
+        with open(cache_path, 'wb') as f:
+            pickle.dump({'_time': datetime.now(), 'data': cache}, f)
+    except Exception:
+        pass
+    return len(need)
+
+
+def get_sp500_ndx_tickers(extra: list[str] = None, local_only: bool = False) -> list[str]:
     """S&P 500 + NASDAQ 100 合并去重，保留大盘流动性好的股票池。"""
-    sp5 = get_sp500_tickers()
-    ndx = get_nasdaq100_tickers()
+    sp5 = get_sp500_tickers(local_only=True) if local_only else get_sp500_tickers()
+    ndx = get_nasdaq100_tickers(local_only=True) if local_only else get_nasdaq100_tickers()
     combined = list(dict.fromkeys(sp5 + [t for t in ndx if t not in set(sp5)]))
     ndx_only = [t for t in ndx if t not in set(sp5)]
     print(f"  合并股票池：S&P500({len(sp5)}) + NDX独有({len(ndx_only)}) = {len(combined)} 只")
     if extra:
         for t in extra:
-            if t.upper() not in combined:
-                combined.append(t.upper())
-    return combined
+            tu = str(t).strip().upper()
+            if not tu or is_non_tradable_symbol(tu):
+                print(f"  [过滤] 忽略不可交易参考符号：{t}")
+                continue
+            if tu not in combined:
+                combined.append(tu)
+    return filter_tradable_symbols(combined)
 
 
-def get_russell2000_tickers(extra: list[str] = None) -> list[str]:
+def get_broad_tickers(extra: list[str] = None, local_only: bool = False) -> list[str]:
+    if local_only:
+        pools = [
+            get_sp500_tickers(local_only=True),
+            get_nasdaq100_tickers(local_only=True),
+            get_russell2000_tickers(local_only=True),
+        ]
+    else:
+        pools = [get_sp500_tickers(), get_nasdaq100_tickers(), get_russell2000_tickers()]
+    if any(not pool for pool in pools) or any(_SOURCE_META.get(name, {}).get('source') == 'builtin_stale' for name in ('sp500', 'nasdaq100', 'russell2000')):
+        raise ValueError('三池合并失败：存在无可用成分的子池')
+    return _append_extra(list(dict.fromkeys(t for pool in pools for t in pool)), extra)
+
+
+def get_universe_sources(universe: str) -> dict:
+    if universe.lower() == 'ai':
+        universe = 'sp500+ndx'
+    names = {'sp500+ndx+russell2000': ['sp500', 'nasdaq100', 'russell2000'],
+             'sp500+ndx': ['sp500', 'nasdaq100'], 'ndx': ['nasdaq100'],
+             'iwm': ['russell2000']}.get(universe, [universe])
+    return {name: dict(_SOURCE_META.get(name, {})) for name in names}
+
+
+def get_russell2000_tickers(extra: list[str] = None, local_only: bool = False) -> list[str]:
     """Russell 2000 成分股。主源 Vanguard VTWO 持仓 API（iShares IWM 已被 bot 防护挡住，降级兜底），
     成功后写 data/universe_cache/russell2000.json，全部失败时回退本地缓存。无内置列表。"""
-    tickers = _try_vtwo_holdings() or _try_iwm_holdings()
+    if local_only:
+        cached = _load_universe_cache('russell2000', quiet=True)
+        if cached:
+            return _append_extra(cached, extra)
+    tickers = _try_vtwo_holdings()
+    source = 'vanguard_vtwo'
+    if not tickers:
+        tickers = _try_iwm_holdings()
+        source = 'ishares_iwm'
     if tickers:
-        _save_universe_cache('russell2000', tickers)
+        _save_universe_cache('russell2000', tickers, source)
     else:
         tickers = _load_universe_cache('russell2000')
     if not tickers:
@@ -278,63 +387,28 @@ def load_extra_tickers() -> list[str]:
         for line in f:
             line = line.split('#', 1)[0].strip()
             if line:
-                tickers.append(line.upper())
+                sym = line.upper()
+                if is_non_tradable_symbol(sym):
+                    print(f"  [过滤] extra_tickers.txt 忽略不可交易参考符号：{sym}")
+                    continue
+                tickers.append(sym)
     return tickers
 
 
-def _rewrite_extra_file(clean_tickers: list[str]) -> None:
-    """回写 extra_tickers.txt，保留注释行和空行，只保留 clean_tickers 中的 ticker（每个只留首次出现）。"""
-    if not os.path.exists(_EXTRA_TICKERS_FILE):
-        return
-    remaining = {t.upper() for t in clean_tickers}
-    with open(_EXTRA_TICKERS_FILE, encoding='utf-8') as f:
-        lines = f.readlines()
-    new_lines = []
-    for line in lines:
-        stripped = line.split('#', 1)[0].strip()
-        if stripped:
-            sym = stripped.upper()
-            if sym in remaining:
-                new_lines.append(line)
-                remaining.discard(sym)  # 只保留首次出现，后续重复跳过
-        else:
-            new_lines.append(line)
-    with open(_EXTRA_TICKERS_FILE, 'w', encoding='utf-8') as f:
-        f.writelines(new_lines)
-
-
-def get_ai_tickers() -> list[str]:
-    """从 data/ai_universe.json 读取 AI 产业链全股票池（去重，保留分组顺序）。"""
-    import json
-    from pathlib import Path
-    path = Path(__file__).resolve().parents[1] / 'data' / 'ai_universe.json'
-    if not path.exists():
-        return []
-    data = json.loads(path.read_text(encoding='utf-8'))
-    seen: set[str] = set()
-    result: list[str] = []
-    for gv in data.get('groups', {}).values():
-        for s in gv.get('symbols', []):
-            if s not in seen:
-                seen.add(s)
-                result.append(s)
-    return result
-
-
-def get_tickers(universe: str = 'sp500', extra: list[str] = None) -> list[str]:
+def get_tickers(universe: str = 'sp500', extra: list[str] = None, local_only: bool = False) -> list[str]:
     """统一入口，按名称选择股票池。自动合并 data/extra_tickers.txt 中的自定义股票。"""
-    # AI 产业链股票池自管理，不走 extra_tickers.txt
     if universe.lower() == 'ai':
-        tickers = get_ai_tickers()
-        if extra:
-            seen = set(tickers)
-            for t in extra:
-                if t not in seen:
-                    tickers.append(t)
-                    seen.add(t)
-        return tickers
+        import warnings
+        warnings.warn(
+            "主观股票池 'ai' 已下线，已自动回退为客观指数核心池 'sp500+ndx'",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        print("  [提示] 主观股票池 'ai' 已下线，自动回退为客观指数池 'sp500+ndx'")
+        universe = 'sp500+ndx'
 
     mapping = {
+        'sp500+ndx+russell2000': get_broad_tickers,
         'sp500+ndx':   get_sp500_ndx_tickers,
         'sp500':       get_sp500_tickers,
         'nasdaq100':   get_nasdaq100_tickers,
@@ -344,10 +418,10 @@ def get_tickers(universe: str = 'sp500', extra: list[str] = None) -> list[str]:
     }
     fn = mapping.get(universe.lower())
     if fn is None:
-        raise ValueError(f"未知股票池：{universe}，可选：sp500+ndx / sp500 / nasdaq100 / russell2000 / ai")
+        raise ValueError(f"未知股票池：{universe}，可选：sp500+ndx+russell2000 / sp500+ndx / sp500 / nasdaq100 / russell2000")
 
-    # 先获取基础股票池（不含 file extra）
-    base = fn(extra=extra)
+    # 先获取基础股票池（不含 file extra）；仅在 local_only=True 时显式透传，保持兼容既有 mock
+    base = fn(extra=extra, local_only=True) if local_only else fn(extra=extra)
     base_set = set(base)
 
     # 加载并去重 extra_tickers.txt
@@ -372,8 +446,8 @@ def get_tickers(universe: str = 'sp500', extra: list[str] = None) -> list[str]:
             parts.append(f"文件内重复 {dups_internal}")
         if dups_base:
             parts.append(f"与 {universe} 重复 {dups_base}")
-        print(f"  extra_tickers.txt 自动移除 {len(dups_internal)+len(dups_base)} 只：{' | '.join(parts)}")
-        _rewrite_extra_file(clean)
+        print(f"  extra_tickers.txt 返回值忽略重复 {len(dups_internal)+len(dups_base)} 只：{' | '.join(parts)}")
+        # 只在返回值中去重，读取股票池不得改写用户的 extras 文件。
 
     # 将剩余 clean extras 追加到结果
     added = []
@@ -385,7 +459,7 @@ def get_tickers(universe: str = 'sp500', extra: list[str] = None) -> list[str]:
     if added:
         print(f"  extra_tickers.txt 追加 {len(added)} 只：{added}，股票池合计 {len(base)} 只")
 
-    return base
+    return filter_tradable_symbols(base)
 
 
 # ── 内部工具函数 ──────────────────────────────────────────────────
@@ -395,20 +469,21 @@ _UNIVERSE_CACHE_DIR = os.path.normpath(
 )
 
 
-def _save_universe_cache(name: str, tickers: list[str]) -> None:
+def _save_universe_cache(name: str, tickers: list[str], source: str = 'online') -> None:
     """成功抓取后落盘，供数据源全部失效时兜底。"""
     import json
+    now = datetime.now().astimezone().isoformat(timespec='seconds')
+    _SOURCE_META[name] = {'source': source, 'as_of': now, 'count': len(tickers), 'cached': False}
     try:
         os.makedirs(_UNIVERSE_CACHE_DIR, exist_ok=True)
         path = os.path.join(_UNIVERSE_CACHE_DIR, f'{name}.json')
         with open(path, 'w', encoding='utf-8') as f:
-            json.dump({'asof': datetime.now().isoformat(timespec='seconds'),
-                       'tickers': tickers}, f)
+            json.dump({'asof': now, 'source': source, 'tickers': tickers}, f)
     except Exception:
         pass
 
 
-def _load_universe_cache(name: str) -> list[str]:
+def _load_universe_cache(name: str, quiet: bool = False) -> list[str]:
     import json
     path = os.path.join(_UNIVERSE_CACHE_DIR, f'{name}.json')
     if not os.path.exists(path):
@@ -418,7 +493,9 @@ def _load_universe_cache(name: str) -> list[str]:
             data = json.load(f)
         tickers = data.get('tickers') or []
         if tickers:
-            print(f"  [警告] {name} 在线获取失败，使用本地缓存（{data.get('asof', '未知时间')}，{len(tickers)} 只）")
+            _SOURCE_META[name] = {'source': data.get('source', 'unknown'), 'as_of': data.get('asof'), 'count': len(tickers), 'cached': True}
+            if not quiet:
+                print(f"  [警告] {name} 在线获取失败，使用本地缓存（{data.get('asof', '未知时间')}，{len(tickers)} 只）")
         return tickers
     except Exception:
         return []
@@ -467,7 +544,7 @@ def _try_nasdaq100_official() -> list[str]:
             raise ValueError(f'成分数量异常：{len(tickers)}')
         as_of = str(root.get('date') or '') or None
         _set_ndx_source_meta('nasdaq_official', as_of, len(tickers))
-        _save_universe_cache('nasdaq100', tickers)
+        _save_universe_cache('nasdaq100', tickers, 'nasdaq_official')
         print(f"  Nasdaq 官方获取成功：{len(tickers)} 只 NASDAQ-100 成分股（{as_of or '日期未知'}）")
         return tickers
     except Exception as e:
@@ -720,9 +797,13 @@ _BUILTIN_SECTOR_MAP = {
 
 
 def _append_extra(tickers: list[str], extra: list[str] = None) -> list[str]:
+    tickers = filter_tradable_symbols(tickers)
     if extra:
         for s in extra:
-            s = s.upper()
+            s = str(s).strip().upper()
+            if not s or is_non_tradable_symbol(s):
+                print(f"  [过滤] 忽略不可交易参考符号：{s}")
+                continue
             if s not in tickers:
                 tickers.append(s)
                 print(f"  追加自选股：{s}")

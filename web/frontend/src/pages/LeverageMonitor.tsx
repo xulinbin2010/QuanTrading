@@ -1,8 +1,16 @@
 import { useMemo, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import ReactECharts from 'echarts-for-react'
 import { getLeverageDashboard } from '../api/client'
+import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import SymbolLink from '../components/SymbolLink'
+
+const LEVERAGE_RULES = [
+  '二维状态：把慢变量杠杆堆积（Crowding）与快变量去杠杆触发（Unwind Trigger）拆开评估；FINRA 融资数据仅作慢变量，不混入盘中触发分。',
+  '证据覆盖率采用固定权重：缺失指标只会降低覆盖率与置信度，不会把少量指标重新归一化成满分。',
+  '组合暴露直接读取本地模拟盘持仓，不连接券商 API；Tracking drag 按每日目标倍数逐日复利计算，自然体现震荡波动损耗。',
+  '盘中成交 pace 按已过时段折算，标有「估」的值仅作预估展示不进入正式 Trigger。',
+]
 
 type ScoreComponent = {
   name: string
@@ -34,7 +42,6 @@ type MarketAggregate = {
 type FundingPoint = {
   date: string
   debit_usd_m?: number
-  credit_krw_100m?: number
 }
 
 type FundingData = {
@@ -62,7 +69,7 @@ type FundingData = {
 type ProductRow = {
   symbol: string
   name: string
-  market: 'US' | 'KR'
+  market: 'US'
   leverage: number
   benchmark: string
   theme: string
@@ -94,7 +101,7 @@ type LeverageDashboard = {
   summary: {
     unwind_score: number | null
     unwind_level: 'low' | 'mid' | 'high'
-    dominant_market?: 'US' | 'KR' | null
+    dominant_market?: 'US' | null
     trigger_score?: number | null
     trigger_band?: 'low' | 'mid' | 'high'
     crowding_score?: number | null
@@ -132,16 +139,16 @@ type LeverageDashboard = {
     embedded_extra_exposure?: number
     effective_exposure?: number
     effective_leverage?: number
-    market_weights?: Record<'US' | 'KR', number>
+    market_weights?: Record<'US', number>
     leveraged_positions?: Array<{ symbol: string; market_value_usd: number; leverage: number; exposure_usd: number }>
     stress_trigger_shock?: number | null
   }
-  markets: { us: MarketAggregate; kr: MarketAggregate }
-  funding: { us: FundingData; kr: FundingData }
+  markets: { us: MarketAggregate }
+  funding: { us: FundingData }
   evidence?: Array<{
     key: string
     layer: 'trigger' | 'crowding' | 'account'
-    market: 'US' | 'KR' | 'ACCOUNT'
+    market: 'US' | 'ACCOUNT'
     label: string
     value?: number | null
     points?: number
@@ -175,10 +182,8 @@ const pct = (value: number | null | undefined, digits = 1) =>
 const ratio = (value: number | null | undefined) =>
   value == null ? '—' : `${value.toFixed(2)}x`
 
-function numberCompact(value: number | null | undefined, currency?: string) {
+function numberCompact(value: number | null | undefined) {
   if (value == null) return '—'
-  if (currency === 'KRW')
-    return `₩${Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format(value)}`
   return `$${Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(value)}`
 }
 
@@ -208,18 +213,30 @@ function levelStyle(level?: string) {
   }
 }
 
-function DecisionCard({ title, value, unit, level, subtitle, meta }: {
+function DecisionCard({ title, value, unit, level, subtitle, meta, tip }: {
   title: string
   value: string
   unit?: string
   level?: string
   subtitle: string
   meta?: string
+  tip?: string
 }) {
   const style = levelStyle(level)
   return (
     <div className={`rounded-xl border px-4 py-3 min-h-[132px] ${style.band}`}>
-      <div className="text-sm text-slate-300">{title}</div>
+      <div className="text-sm text-slate-300">
+        {tip ? (
+          <HoverTip title={title} body={tip}>
+            <span className="inline-flex items-center cursor-help">
+              {title}
+              <TipHintIcon />
+            </span>
+          </HoverTip>
+        ) : (
+          title
+        )}
+      </div>
       <div className="flex items-baseline gap-2 mt-2">
         <span className={`text-2xl font-semibold ${style.text}`}>{value}</span>
         {unit && <span className="text-xs text-slate-500">{unit}</span>}
@@ -240,13 +257,13 @@ function ConfidenceBadge({ value }: { value?: string }) {
   return <span className={`text-[10px] px-1.5 py-0.5 rounded ${cls}`}>置信度 {label}</span>
 }
 
-function MarketCard({ market, data }: { market: 'US' | 'KR'; data: MarketAggregate }) {
+function MarketCard({ data }: { data: MarketAggregate }) {
   const style = levelStyle(data.unwind_level)
   return (
     <div className="rounded-xl border border-slate-700 bg-slate-800/70 p-4">
       <div className="flex items-center justify-between">
         <div>
-          <div className="text-sm font-semibold text-white">{market === 'US' ? '🇺🇸 美国' : '🇰🇷 韩国'}产品压力</div>
+          <div className="text-sm font-semibold text-white">🇺🇸 美股杠杆产品压力</div>
           <div className="text-xs text-slate-500 mt-0.5">
             as-of {data.as_of ?? '—'} · 可用 {data.available_products}/{data.configured_products}
             {data.older_bar_count > 0 && <span className="text-yellow-400"> · {data.older_bar_count} 只较旧</span>}
@@ -451,10 +468,10 @@ function InterpretationCard({ data }: { data: LeverageDashboard }) {
         <div>• {data.posture?.reason || '等待更多可用证据。'}</div>
         {personal?.available
           ? <>
-              <div>• 账户缓冲 {personal.margin_cushion_pct?.toFixed(1) ?? '—'}%，margin debt {numberCompact(personal.margin_debt, 'USD')}。</div>
-              <div>• Broker leverage {personal.broker_leverage?.toFixed(2) ?? '—'}×；计入 2X/3X 后 {personal.effective_leverage?.toFixed(2) ?? '—'}×。</div>
+              <div>• 模拟盘现金占比 {personal.margin_cushion_pct?.toFixed(1) ?? '—'}%，margin debt {numberCompact(personal.margin_debt)}。</div>
+              <div>• 持仓名义杠杆 {personal.broker_leverage?.toFixed(2) ?? '—'}×；计入 2X/3X 后 {personal.effective_leverage?.toFixed(2) ?? '—'}×。</div>
             </>
-          : <div>• 未关联有效实盘诊断快照，当前姿态只反映市场，不反映你的爆仓距离。</div>}
+          : <div>• 当前模拟盘暂无持仓，当前姿态仅反映全市场杠杆环境。</div>}
       </div>
       <div className="border-t border-slate-700 pt-3 space-y-2">
         <div>
@@ -473,14 +490,12 @@ function InterpretationCard({ data }: { data: LeverageDashboard }) {
   )
 }
 
-function FundingCard({ market, data }: { market: 'US' | 'KR'; data: FundingData }) {
+function FundingCard({ data }: { data: FundingData }) {
   if (!data.available) {
     return (
       <div className="rounded-xl border border-slate-700 bg-slate-800/70 p-4 min-h-[260px]">
         <div className="flex items-center justify-between">
-          <div className="text-sm font-semibold text-white">
-            {market === 'US' ? '🇺🇸 美国融资余额' : '🇰🇷 韩国信用融资'}
-          </div>
+          <div className="text-sm font-semibold text-white">🇺🇸 美股融资余额（FINRA）</div>
           <span className="text-xs px-2 py-0.5 rounded bg-slate-700 text-slate-400">Unavailable</span>
         </div>
         <div className="mt-10 text-sm text-slate-400 text-center">
@@ -498,7 +513,6 @@ function FundingCard({ market, data }: { market: 'US' | 'KR'; data: FundingData 
   }
 
   const history = data.history ?? []
-  const valueKey = market === 'US' ? 'debit_usd_m' : 'credit_krw_100m'
   const chart = {
     backgroundColor: 'transparent',
     grid: { left: 52, right: 12, top: 16, bottom: 30 },
@@ -514,7 +528,7 @@ function FundingCard({ market, data }: { market: 'US' | 'KR'; data: FundingData 
       scale: true,
       axisLabel: {
         color: '#64748b', fontSize: 10,
-        formatter: (v: number) => market === 'US' ? `$${(v / 1_000).toFixed(0)}B` : `${(v / 10_000).toFixed(0)}兆`,
+        formatter: (v: number) => `$${(v / 1_000).toFixed(0)}B`,
       },
       splitLine: { lineStyle: { color: '#33415555' } },
     },
@@ -522,21 +536,19 @@ function FundingCard({ market, data }: { market: 'US' | 'KR'; data: FundingData 
       type: 'line',
       smooth: true,
       symbol: 'none',
-      data: history.map(p => (p as unknown as Record<string, number>)[valueKey]),
-      lineStyle: { color: market === 'US' ? '#38bdf8' : '#a78bfa', width: 2 },
-      areaStyle: { color: market === 'US' ? 'rgba(56,189,248,.08)' : 'rgba(167,139,250,.08)' },
+      data: history.map(p => p.debit_usd_m),
+      lineStyle: { color: '#38bdf8', width: 2 },
+      areaStyle: { color: 'rgba(56,189,248,.08)' },
     }],
   }
 
-  const latestText = market === 'US'
-    ? `$${((data.latest ?? 0) / 1_000).toFixed(1)}B`
-    : `₩${((data.latest ?? 0) / 10_000).toFixed(2)}兆`
+  const latestText = `$${((data.latest ?? 0) / 1_000).toFixed(1)}B`
 
   return (
     <div className="rounded-xl border border-slate-700 bg-slate-800/70 p-4">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <div className="text-sm font-semibold text-white">{market === 'US' ? '🇺🇸 美国融资余额' : '🇰🇷 韩国信用融资'}</div>
+          <div className="text-sm font-semibold text-white">🇺🇸 美股融资余额（FINRA）</div>
           <div className="flex items-baseline gap-2 mt-1.5">
             <span className="text-xl font-mono font-semibold text-slate-100">{latestText}</span>
             <span className="text-xs text-slate-500">as-of {data.as_of}</span>
@@ -554,7 +566,7 @@ function FundingCard({ market, data }: { market: 'US' | 'KR'; data: FundingData 
         <span className="text-slate-500">同比 <b className={moveColor(data.yoy)}>{pct(data.yoy)}</b></span>
         <span className="text-slate-500">{data.history_window ?? 36}期分位 <b className="text-slate-200">{pct(data.percentile_36, 0)}</b></span>
       </div>
-      <ReactECharts option={chart} style={{ height: 150 }} notMerge />
+      <ReactECharts option={chart} style={{ height: 180 }} notMerge />
       <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 mt-1">
         <span>{data.publication_lag}</span>
         {data.source_url && <a href={data.source_url} target="_blank" rel="noreferrer" className="text-blue-400 hover:text-blue-300">{data.source} ↗</a>}
@@ -564,27 +576,18 @@ function FundingCard({ market, data }: { market: 'US' | 'KR'; data: FundingData 
 }
 
 function ProductTable({ rows }: { rows: ProductRow[] }) {
-  const [market, setMarket] = useState<'ALL' | 'US' | 'KR'>('ALL')
   const [direction, setDirection] = useState<'ALL' | 'long' | 'inverse'>('ALL')
   const shown = useMemo(
     () => rows
-      .filter(r => market === 'ALL' || r.market === market)
       .filter(r => direction === 'ALL' || r.direction === direction)
       .sort((a, b) => (b.anomaly_score ?? -1) - (a.anomaly_score ?? -1)),
-    [rows, market, direction],
+    [rows, direction],
   )
 
   return (
     <div className="rounded-xl border border-slate-700 bg-slate-800/60 overflow-hidden">
       <div className="px-4 py-3 border-b border-slate-700 flex items-center gap-2 flex-wrap">
-        <div className="text-sm font-semibold text-white mr-2">杠杆产品异常榜</div>
-        {(['ALL', 'US', 'KR'] as const).map(v => (
-          <button key={v} onClick={() => setMarket(v)}
-            className={`px-2.5 py-1 rounded text-xs ${market === v ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'}`}>
-            {v === 'ALL' ? '全部市场' : v === 'US' ? '🇺🇸 美国' : '🇰🇷 韩国'}
-          </button>
-        ))}
-        <span className="w-px h-5 bg-slate-600 mx-1" />
+        <div className="text-sm font-semibold text-white mr-2">美股杠杆产品异常榜</div>
         {([
           ['ALL', '全部方向'],
           ['long', '正向杠杆'],
@@ -618,12 +621,9 @@ function ProductTable({ rows }: { rows: ProductRow[] }) {
               <tr key={r.symbol} className="border-b border-slate-700/40 hover:bg-slate-700/20">
                 <td className="px-4 py-2">
                   <div className="flex items-center gap-2">
-                    <span className="text-sm">{r.market === 'US' ? '🇺🇸' : '🇰🇷'}</span>
                     <div>
                       <div className="flex items-center gap-1.5">
-                        <SymbolLink symbol={r.symbol} className="font-mono font-semibold text-slate-100">
-                          {r.symbol.replace('.KS', '')}
-                        </SymbolLink>
+                        <SymbolLink symbol={r.symbol} className="font-mono font-semibold text-slate-100" />
                         <span className="text-[10px] px-1 rounded bg-slate-700 text-slate-400">{r.theme}</span>
                       </div>
                       <div className="text-[11px] text-slate-500 truncate max-w-[290px]">
@@ -639,7 +639,7 @@ function ProductTable({ rows }: { rows: ProductRow[] }) {
                 </td>
                 {r.available ? (
                   <>
-                    <td className="px-2 py-2 text-right font-mono text-slate-300">{numberCompact(r.price, r.currency)}</td>
+                    <td className="px-2 py-2 text-right font-mono text-slate-300">{numberCompact(r.price)}</td>
                     <td className={`px-2 py-2 text-right font-mono ${moveColor(r.ret_1d)}`}>{pct(r.ret_1d)}</td>
                     <td className={`px-2 py-2 text-right font-mono ${moveColor(r.ret_5d)}`}>{pct(r.ret_5d)}</td>
                     <td className={`px-2 py-2 text-right font-mono ${moveColor(r.ret_20d)}`}>{pct(r.ret_20d)}</td>
@@ -670,9 +670,6 @@ function ProductTable({ rows }: { rows: ProductRow[] }) {
 }
 
 export default function LeverageMonitor({ embedded = false }: { embedded?: boolean }) {
-  const qc = useQueryClient()
-  const [refreshing, setRefreshing] = useState(false)
-  const [error, setError] = useState<string | null>(null)
   const { data, isLoading } = useQuery<LeverageDashboard>({
     queryKey: ['leverage-dashboard'],
     queryFn: () => getLeverageDashboard(false),
@@ -681,20 +678,6 @@ export default function LeverageMonitor({ embedded = false }: { embedded?: boole
     retry: false,
   })
 
-  async function refresh() {
-    setRefreshing(true)
-    setError(null)
-    try {
-      const fresh = await getLeverageDashboard(true)
-      qc.setQueryData(['leverage-dashboard'], fresh)
-    } catch (err: unknown) {
-      const e = err as { response?: { data?: { detail?: string } }; message?: string }
-      setError(e.response?.data?.detail || e.message || '刷新失败')
-    } finally {
-      setRefreshing(false)
-    }
-  }
-
   if (isLoading || !data) {
     return (
       <div className="space-y-4">
@@ -702,7 +685,7 @@ export default function LeverageMonitor({ embedded = false }: { embedded?: boole
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           {[1, 2, 3].map(i => <div key={i} className="h-40 rounded-xl bg-slate-800/70 animate-pulse" />)}
         </div>
-        <div className="text-sm text-slate-400 text-center">正在获取韩国与美国杠杆产品行情及官方融资余额…</div>
+        <div className="text-sm text-slate-400 text-center">正在获取美股杠杆产品行情及 FINRA 官方融资余额…</div>
       </div>
     )
   }
@@ -719,27 +702,21 @@ export default function LeverageMonitor({ embedded = false }: { embedded?: boole
 
   return (
     <div className="space-y-5">
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
-          <div className="flex items-center gap-2">
-            {!embedded && <h1 className="text-lg font-semibold text-white">杠杆压力监控 ⚡</h1>}
-            {embedded && <h2 className="text-sm font-semibold text-white">美韩杠杆与流动性压力</h2>}
-            {data.is_stale && <span className="text-xs px-2 py-0.5 rounded bg-yellow-900/50 text-yellow-300">Stale cache</span>}
-          </div>
-          <p className="text-sm text-slate-400 mt-1">
-            分开观察杠杆堆积（Crowding）与去杠杆压力（Unwind），覆盖美国和韩国主要 2X / 3X / inverse 产品。
-          </p>
-          <div className="text-xs text-slate-500 mt-1">
-            获取于 {updated} 北京 · bar as-of：US {data.markets.us.as_of ?? '—'} / KR {data.markets.kr.as_of ?? '—'} · {data.market_data_source}（delayed / near-real-time）· 行情可用 {totalAvailable}/{data.products.length}
-          </div>
+      <div>
+        <div className="flex items-center gap-2">
+          {!embedded && <h1 className="text-lg font-semibold text-white">杠杆压力监控 ⚡</h1>}
+          {embedded && <h2 className="text-sm font-semibold text-white">美股杠杆与流动性压力</h2>}
+          <PageRuleTip title="杠杆压力计算口径" items={LEVERAGE_RULES} />
+          {data.is_stale && <span className="text-xs px-2 py-0.5 rounded bg-yellow-900/50 text-yellow-300">Stale cache</span>}
         </div>
-        <button onClick={refresh} disabled={refreshing}
-          className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-sm font-medium transition-colors disabled:opacity-50">
-          {refreshing ? '刷新中…' : '↻ 强制刷新'}
-        </button>
+        <p className="text-sm text-slate-400 mt-1">
+          分开观察杠杆堆积（Crowding）与去杠杆压力（Unwind），覆盖美股主要 2X / 3X / inverse 产品。
+        </p>
+        <div className="text-xs text-slate-500 mt-1">
+          快照生成于 {updated} 北京 · bar as-of：{data.markets.us.as_of ?? '—'} · {data.market_data_source}（delayed / near-real-time）· 行情可用 {totalAvailable}/{data.products.length}
+        </div>
       </div>
 
-      {error && <div className="rounded-lg border border-red-800/60 bg-red-950/30 px-3 py-2 text-sm text-red-300">{error}</div>}
       {data.is_stale && (
         <div className="rounded-lg border border-yellow-800/60 bg-yellow-950/20 px-3 py-2 text-sm text-yellow-300">
           本次外部行情不可用，当前展示最近成功缓存：{data.stale_reason || '原因未知'}
@@ -753,15 +730,16 @@ export default function LeverageMonitor({ embedded = false }: { embedded?: boole
           level={data.summary.unwind_level}
           subtitle={`Crowding ${data.summary.crowding_score?.toFixed(0) ?? '—'} × Trigger ${data.summary.trigger_score?.toFixed(0) ?? '—'}`}
           meta={`证据覆盖 ${data.summary.evidence_coverage?.toFixed(0) ?? '—'}% · 置信度 ${data.summary.confidence === 'high' ? '高' : data.summary.confidence === 'medium' ? '中' : '低'}`}
+          tip="由慢变量 Crowding（杠杆堆积脆弱度）与快变量 Unwind Trigger（盘中/日线去杠杆冲击）二维交叉判定，并标注固定权重下的证据覆盖率。"
         />
         <DecisionCard
-          title="我的保证金缓冲"
+          title="模拟盘现金缓冲"
           value={personal?.available && personal.margin_cushion_pct != null ? `${personal.margin_cushion_pct.toFixed(1)}%` : '未关联'}
           level={personal?.available ? personalLevel : 'low'}
           subtitle={personal?.available
-            ? `Excess ${numberCompact(personal.excess_liquidity, 'USD')} / EWL`
-            : personal?.setup_hint || '先在实盘诊断保存账户快照'}
-          meta={personal?.as_of ? `快照 ${personal.as_of}` : '不接正式账户 API'}
+            ? `可用现金 ${numberCompact(personal.excess_liquidity)}`
+            : personal?.setup_hint || '可在「持仓总览」推进模拟盘'}
+          meta={personal?.as_of ? `模拟盘截至 ${personal.as_of}` : '本地模拟盘（无券商接口）'}
         />
         <DecisionCard
           title="穿透后有效杠杆"
@@ -771,7 +749,8 @@ export default function LeverageMonitor({ embedded = false }: { embedded?: boole
           subtitle={personal?.available
             ? `Broker ${personal.broker_leverage?.toFixed(2) ?? '—'}× + ETF embedded`
             : '需要持仓市值与 2X/3X 产品映射'}
-          meta={personal?.available ? `融资负债 ${numberCompact(personal.margin_debt, 'USD')}` : undefined}
+          meta={personal?.available ? `融资负债 ${numberCompact(personal.margin_debt)}` : undefined}
+          tip="统计本地模拟盘真实风险暴露，叠加已识别的 2X/3X 标的隐含倍数；纯正股无融资持仓时通常 ≤ 1.0×。"
         />
         <DecisionCard
           title="当前风控姿态"
@@ -779,12 +758,12 @@ export default function LeverageMonitor({ embedded = false }: { embedded?: boole
           level={data.posture?.level}
           subtitle={data.posture?.reason || '等待更多证据'}
           meta="Guardrail，不是自动买卖信号"
+          tip="根据市场去杠杆状态与账户缓冲给出的仓位防守建议，仅作人工风控护栏（Guardrail），不会自动执行下单。"
         />
       </div>
 
-      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-        <MarketCard market="US" data={data.markets.us} />
-        <MarketCard market="KR" data={data.markets.kr} />
+      <div className="grid grid-cols-1 xl:grid-cols-[1fr_1.45fr] gap-4">
+        <MarketCard data={data.markets.us} />
         <HistoryCard history={data.history ?? []} />
       </div>
 
@@ -795,10 +774,7 @@ export default function LeverageMonitor({ embedded = false }: { embedded?: boole
             <p className="text-xs text-slate-500 mt-0.5">高位代表脆弱性，环比收缩才更接近正在发生的 deleveraging。</p>
           </div>
         </div>
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-          <FundingCard market="US" data={data.funding.us} />
-          <FundingCard market="KR" data={data.funding.kr} />
-        </div>
+        <FundingCard data={data.funding.us} />
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-[1.65fr_1fr] gap-4">
@@ -808,15 +784,11 @@ export default function LeverageMonitor({ embedded = false }: { embedded?: boole
 
       <ProductTable rows={data.products} />
 
-      {/* 说明 */}
-      <div className="text-sm text-slate-400 space-y-1">
-        <div>· <span className="text-slate-300">二维状态</span> 把慢变量 Crowding 与快变量 Unwind Trigger 分开；FINRA/KOFIA 融资数据不再混入盘中触发分数。</div>
-        <div>· <span className="text-slate-300">Evidence coverage</span> 使用固定权重；缺数据会降低覆盖率与置信度，不会把少量可用指标重新归一化成 100 分。</div>
-        <div>· <span className="text-slate-300">个人账户</span> 只读取本地“实盘诊断”快照；穿透杠杆自动识别注册表中的 MUU、RAM、ARMG 等每日 2X/3X 产品，不连接正式账户 API。</div>
-        <div>· <span className="text-slate-300">Tracking drag</span> 按“每日目标倍数”逐日复利计算，不用错误的“20 日指数涨幅 × 2/3”近似；震荡行情中的 volatility decay 会自然反映出来。</div>
-        <div>· <span className="text-slate-300">成交 pace</span> 在交易时段内按已过时间比例折算，标有“估”的值只作 preliminary 展示、不进入正式 Trigger；yfinance 免费行情不能当作交易所 real-time feed。</div>
-        {data.warnings.map((warning, i) => <div key={i}>· {warning}</div>)}
-      </div>
+      {data.warnings.length > 0 && (
+        <div className="rounded-lg border border-amber-700/60 bg-amber-950/20 px-4 py-2.5 text-xs text-amber-300 space-y-1">
+          {data.warnings.map((warning, i) => <div key={i}>⚠ {warning}</div>)}
+        </div>
+      )}
     </div>
   )
 }

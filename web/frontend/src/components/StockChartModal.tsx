@@ -2,24 +2,15 @@
  * 全局共享：股票详情弹窗（K 线 + EMA + 因子 + 分析师）。
  * 通过 <StockChartProvider> + useStockChart() 在任何位置调起。
  */
-import { useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import ReactECharts from 'echarts-for-react'
-import { getStockDetail, getStockNews, getAStockDetail } from '../api/client'
-import { AI_COMPANY_META } from '../data/aiCompanyMeta'
+import { getCnStockDetail, getStockDetail, getStockNews } from '../api/client'
 
 // ── 内嵌辅助组件（与 MarketScan 同源）────────────────────────
 
 function BoolIcon({ v }: { v: boolean }) {
   return v ? <span className="text-green-400">✓</span> : <span className="text-slate-600">✗</span>
-}
-
-function EmaStateBadge({ state }: { state?: string }) {
-  const cfg = state === 'strong' ? { t: '强 · 站上EMA7/21', c: 'text-emerald-400' }
-    : state === 'weak' ? { t: '破EMA7', c: 'text-amber-400' }
-    : state === 'broken' ? { t: '破EMA21', c: 'text-red-400' }
-    : { t: '-', c: 'text-slate-500' }
-  return <span className={`text-sm font-semibold ${cfg.c}`}>{cfg.t}</span>
 }
 
 function RsBar({ v }: { v: number }) {
@@ -50,26 +41,47 @@ function FmtNum({ v, decimals = 1, suffix = '' }: { v: number | null | undefined
 
 // ── 主组件 ──────────────────────────────────────────────────
 
-export default function StockChartModal({ symbol, market = 'us', onClose }: {
-  symbol: string; market?: 'us' | 'a'; onClose: () => void
+export default function StockChartModal({ symbol, onClose }: {
+  symbol: string; onClose: () => void
 }) {
+  const isCnStock = /^\d{6}$/.test(symbol)
   const [activeTab, setActiveTab] = useState<'tech' | 'analyst'>('tech')
-  const isAStock = market === 'a'
+  const [years, setYears] = useState<1 | 2>(1)
+
+  useEffect(() => {
+    setActiveTab('tech')
+  }, [symbol])
 
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['stock-detail', market, symbol],
-    queryFn: () => isAStock ? getAStockDetail(symbol, 120) : getStockDetail(symbol, 120),
+    queryKey: ['stock-detail', symbol, years, isCnStock ? 'cn' : 'us'],
+    queryFn: () => isCnStock ? getCnStockDetail(symbol, { years }) : getStockDetail(symbol, { years }),
   })
 
   // modal 一打开就预取（不等切 tab）：看 K 线那几秒后台拉完，点「分析师 & 公告」基本秒开
   const { data: newsData, isLoading: newsLoading } = useQuery({
     queryKey: ['stock-news', symbol],
     queryFn: () => getStockNews(symbol),
-    enabled: !isAStock,
+    enabled: !isCnStock,
     staleTime: 2 * 60 * 60 * 1000,
   })
 
-  const klineOption = data ? {
+  const [theme, setTheme] = useState(() => document.documentElement.className)
+  useEffect(() => {
+    const root = document.documentElement
+    const observer = new MutationObserver(() => setTheme(root.className))
+    observer.observe(root, { attributes: true, attributeFilter: ['class'] })
+    return () => observer.disconnect()
+  }, [])
+  const chartColors = useMemo(() => {
+    const palette = getComputedStyle(document.documentElement)
+    return {
+      axis: palette.getPropertyValue('--color-slate-400').trim(),
+      grid: palette.getPropertyValue('--color-slate-700').trim(),
+      track: palette.getPropertyValue('--color-slate-600').trim(),
+    }
+  }, [theme])
+
+  const klineOption = useMemo(() => data ? {
     backgroundColor: 'transparent',
     tooltip: {
       trigger: 'axis', axisPointer: { type: 'cross' },
@@ -91,18 +103,25 @@ export default function StockChartModal({ symbol, market = 'us', onClose }: {
         return h
       },
     },
-    legend: { data: ['K线', 'EMA7', 'EMA21'], textStyle: { color: '#94a3b8' }, top: 0 },
+    legend: { data: ['K线', 'EMA7', 'EMA21'], textStyle: { color: chartColors.axis }, top: 0 },
     grid: [
       { left: 60, right: 20, top: 30, bottom: 120 },
       { left: 60, right: 20, top: '70%', bottom: 40 },
     ],
     xAxis: [
-      { type: 'category', data: data.ohlcv.map((d: any) => d.date), axisLabel: { color: '#94a3b8', fontSize: 10 }, axisLine: { lineStyle: { color: '#334155' } }, gridIndex: 0 },
+      { type: 'category', data: data.ohlcv.map((d: any) => d.date), axisLabel: { color: chartColors.axis, fontSize: 10 }, axisLine: { lineStyle: { color: chartColors.track } }, gridIndex: 0 },
       { type: 'category', data: data.ohlcv.map((d: any) => d.date), axisLabel: { show: false }, gridIndex: 1 },
     ],
     yAxis: [
-      { scale: true, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } }, gridIndex: 0 },
-      { scale: true, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } }, gridIndex: 1 },
+      { scale: true, axisLabel: { color: chartColors.axis, fontSize: 10 }, splitLine: { lineStyle: { color: chartColors.grid } }, gridIndex: 0 },
+      { scale: true, axisLabel: { color: chartColors.axis, fontSize: 10 }, splitLine: { lineStyle: { color: chartColors.grid } }, gridIndex: 1 },
+    ],
+    dataZoom: [
+      { type: 'inside', xAxisIndex: [0, 1], zoomOnMouseWheel: true, moveOnMouseMove: true },
+      { type: 'slider', xAxisIndex: [0, 1], bottom: 8, height: 20, left: 60, right: 20,
+        showDetail: false, showDataShadow: false, brushSelect: false,
+        borderColor: chartColors.track, backgroundColor: chartColors.grid,
+        handleStyle: { color: chartColors.axis, borderColor: chartColors.axis } },
     ],
     series: [
       {
@@ -128,13 +147,13 @@ export default function StockChartModal({ symbol, market = 'us', onClose }: {
         })),
       },
     ],
-  } : {}
+  } : {}, [data, chartColors])
 
   const rsOption = data ? {
     backgroundColor: 'transparent',
     grid: { left: 60, right: 20, top: 10, bottom: 30 },
-    xAxis: { type: 'category', data: data.factors.map((f: any) => f.date), axisLabel: { color: '#94a3b8', fontSize: 10 }, axisLine: { lineStyle: { color: '#334155' } } },
-    yAxis: { axisLabel: { color: '#94a3b8', fontSize: 10, formatter: (v: number) => (v * 100).toFixed(0) + '%' }, splitLine: { lineStyle: { color: '#1e293b' } } },
+    xAxis: { type: 'category', data: data.factors.map((f: any) => f.date), axisLabel: { color: chartColors.axis, fontSize: 10 }, axisLine: { lineStyle: { color: chartColors.track } } },
+    yAxis: { axisLabel: { color: chartColors.axis, fontSize: 10, formatter: (v: number) => (v * 100).toFixed(0) + '%' }, splitLine: { lineStyle: { color: chartColors.grid } } },
     series: [{
       type: 'line', smooth: true, symbol: 'none',
       data: data.factors.map((f: any) => f.rs_score),
@@ -154,18 +173,18 @@ export default function StockChartModal({ symbol, market = 'us', onClose }: {
     ? (_lastBar.close - _prevBar.close) / _prevBar.close : null
   const ytd: number | null = data?.ytd ?? null   // 年初至今涨跌幅（后端计算）
 
-  const TABS = [
-    { key: 'tech',    label: '技术分析' },
-    ...(!isAStock ? [{ key: 'analyst' as const, label: '分析师 & 公告' }] : []),
-  ] as const
+  const TABS = (isCnStock
+    ? [{ key: 'tech', label: '技术分析' }]
+    : [
+        { key: 'tech',    label: '技术分析' },
+        { key: 'analyst', label: '分析师 & 公告' },
+      ]
+  ) as readonly { key: 'tech' | 'analyst'; label: string }[]
 
-  // 一句话公司定位：AI 池策展简介（中文，最准）优先，非池票退回 yfinance 行业；A 股用主题板块
-  const meta = !isAStock ? AI_COMPANY_META[symbol] : undefined
-  const positioning = [
-    meta ? `${meta.name} · ${meta.desc}` : null,
-    !isAStock && (data as any)?.sector ? `${(data as any).sector}${(data as any).industry ? ' / ' + (data as any).industry : ''}` : null,
-    isAStock && (data as any)?.group_label ? `AI硬件 · ${(data as any).group_label}` : null,
-  ].filter(Boolean).join('　·　')
+  // 一句话行业定位：直接展示 yfinance 客观行业分类
+  const positioning = (data as any)?.sector
+    ? `${(data as any).sector}${(data as any).industry ? ' / ' + (data as any).industry : ''}`
+    : ''
 
   return (
     <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50" onClick={onClose}>
@@ -176,7 +195,7 @@ export default function StockChartModal({ symbol, market = 'us', onClose }: {
           <div>
             <div className="text-white font-semibold">
               {data?.info?.name && <span>{data.info.name} </span>}
-              <span className="font-mono text-sm text-slate-400">{symbol}</span> {isAStock ? '🇨🇳' : ''}
+              <span className="font-mono text-sm text-slate-400">{symbol}</span>
               <span className="text-slate-500 text-sm font-normal"> — 个股详情</span>
             </div>
             {positioning && <div className="text-sm text-slate-400 mt-0.5">{positioning}</div>}
@@ -199,6 +218,23 @@ export default function StockChartModal({ symbol, market = 'us', onClose }: {
               {t.label}
             </button>
           ))}
+          {activeTab === 'tech' && (
+            <div className="ml-auto flex items-center gap-1 px-4" role="group" aria-label="K 线时间范围">
+              {([1, 2] as const).map(range => (
+                <button
+                  key={range}
+                  type="button"
+                  aria-pressed={years === range}
+                  onClick={() => setYears(range)}
+                  className={`rounded border px-2.5 py-1 text-sm transition-colors ${years === range
+                    ? 'border-blue-500 bg-slate-700 text-slate-100'
+                    : 'border-transparent text-slate-300 hover:bg-slate-700 hover:text-slate-100'}`}
+                >
+                  近 {range} 年
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* 内容区（可滚动） */}
@@ -209,47 +245,31 @@ export default function StockChartModal({ symbol, market = 'us', onClose }: {
             <div className="space-y-4">
               {isLoading && <div className="text-slate-400 text-sm py-8 text-center">加载中...</div>}
               {isError   && <div className="text-red-400 text-sm py-8 text-center">加载失败</div>}
-              {data && (() => {
+              {data && !data.ohlcv.length && <div className="text-slate-400 text-sm py-8 text-center">该范围暂无日线</div>}
+              {!!data?.ohlcv.length && (() => {
                 const last = data.factors[data.factors.length - 1]
-                const info = data.info ?? {}
-                const showIndustry = isAStock ? (info.group_label || info.sw_industry) : (data.sector || data.industry)
+                const showIndustry = data.sector || data.industry
                 return (
                   <>
                     {/* 所属板块 / 行业 */}
                     {showIndustry && (
                       <div className="flex items-center gap-2 flex-wrap">
-                        {isAStock ? (
-                          <>
-                            {info.group_label && <span className="px-2 py-0.5 rounded text-xs bg-blue-900/50 text-blue-300 font-medium">{info.group_label}</span>}
-                            {info.sw_industry && <span className="text-xs text-slate-400">申万行业：{info.sw_industry}</span>}
-                          </>
-                        ) : (
-                          <>
-                            {data.sector && <span className="px-2 py-0.5 rounded text-xs bg-blue-900/50 text-blue-300 font-medium">{data.sector}</span>}
-                            {data.industry && <span className="text-xs text-slate-400">{data.industry}</span>}
-                          </>
-                        )}
+                        {data.sector && <span className="px-2 py-0.5 rounded text-xs bg-blue-900/50 text-blue-300 font-medium">{data.sector}</span>}
+                        {data.industry && <span className="text-xs text-slate-400">{data.industry}</span>}
                       </div>
                     )}
 
                     {/* 技术指标状态（现价/今日涨幅/YTD 置于首三格） */}
-                    <div className={`grid ${isAStock ? 'grid-cols-8' : 'grid-cols-7'} gap-1.5`}>
-                      {([
+                    <div className="grid grid-cols-7 gap-1.5">
+                      {[
                         { label: '现价',  value: <span className="font-mono text-xs text-slate-200">{_lastBar?.close ?? '—'}</span> },
                         { label: '今日',  value: <FmtPct v={lastChg} decimals={2} /> },
                         { label: 'YTD',   value: <FmtPct v={ytd} decimals={1} /> },
-                        ...(isAStock ? [
-                        { label: 'RS（沪深300·5日）', value: <FmtPct v={info.rs_5d} /> },
-                        { label: '均线状态',          value: <EmaStateBadge state={info.ema_state} /> },
-                        { label: '换手率',            value: <FmtNum v={info.turnover} decimals={1} suffix="%" /> },
-                        { label: '5日涨跌',           value: <FmtPct v={info.mom_5d} /> },
-                        { label: '20日涨跌',          value: <FmtPct v={info.mom_20d} /> },
-                      ] : [
                         { label: 'RS 分数',  value: <RsBar v={last.rs_score ?? 0} /> },
                         { label: '趋势向上', value: <BoolIcon v={last.uptrend} /> },
                         { label: '价格突破', value: <BoolIcon v={last.breakout} /> },
                         { label: '放量',     value: <BoolIcon v={last.vol_surge} /> },
-                      ])]).map(({ label, value }) => (
+                      ].map(({ label, value }) => (
                         <div key={label} className="bg-slate-700/50 rounded p-1.5">
                           <div className="text-[11px] text-slate-400 mb-0.5 truncate" title={label}>{label}</div>
                           <div>{value}</div>
@@ -283,7 +303,7 @@ export default function StockChartModal({ symbol, market = 'us', onClose }: {
                     {/* K 线 */}
                     <div>
                       <div className="mb-2 text-xs text-slate-400">K 线（含 EMA7 / EMA21）</div>
-                      <ReactECharts option={klineOption} style={{ height: 320 }} notMerge />
+                      <ReactECharts key={years} option={klineOption} style={{ height: 320 }} notMerge />
                     </div>
 
                     {/* RS 走势 */}

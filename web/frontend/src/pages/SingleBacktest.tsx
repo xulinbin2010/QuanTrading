@@ -1,7 +1,32 @@
 import { useEffect, useMemo, useState } from 'react'
 import ReactECharts from 'echarts-for-react'
 import DatePicker from '../components/DatePicker'
+import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import SymbolLink from '../components/SymbolLink'
+
+const SINGLE_BT_RULES = [
+  '纯现金 1x 单股波段回测（无融资杠杆）：首次入场建立底仓，趋势多头回踩 EMA21 附近分批补仓，短线偏离 EMA21 超过 ATR 倍数时卖出加仓批次锁定波段利润，收盘跌破止损 EMA 全部清仓。',
+  '对比基准：B&H 同底仓（按相同底仓比例无脑持有，同等资金暴露最公平）、B&H 满仓（100% 满仓持有上限参考）、RSMomentum 单路与 SPY。',
+  '所有信号均按 T 日收盘判定、T+1 开盘撮合，扣减 IBKR 阶梯佣金。',
+]
+
+const SINGLE_TIPS = {
+  rsEntry: {
+    title: 'RSMomentum 严苛入场',
+    body: '需同时满足 5 项条件（RS > 0、接近 50 日高点、放量、回撤受控、趋势多头）才建底仓，一年通常触发 1–3 次，信号稀缺但质量较高。',
+  },
+  emaEntry: {
+    title: 'EMA 宽松入场',
+    body: '只要满足收盘 > EMA 快线且 EMA 快线 > 止损 EMA（多头排列）即建立底仓，信号频次通常是严苛模式的 5–10 倍。',
+  },
+  basePct: { title: '底仓占比', body: '首次入场信号触发时投入的初始资金比例（如 0.50 表示 50% 仓位）。' },
+  addMult: { title: '单次补仓倍数', body: '每次回踩 EMA 快线补仓的规模相对于底仓的倍数（如 0.50 表示每次补 50% 底仓）。' },
+  maxAdds: { title: '最大补仓次数', body: '单轮持仓期间最多允许执行的加仓次数；纯现金模式下总暴露上限为 100%。' },
+  touchTol: { title: 'EMA21 容差', body: '股价回踩至 EMA 快线上下 ±容差比例范围内（且多头趋势完好）即视为触线补仓机会。' },
+  sellAtr: { title: '偏离卖出 ATR×', body: '当收盘价向上偏离 EMA 快线超过 N 倍 ATR 时，分批卖出加仓筹码锁定短线波段利润（底仓继续持有）。' },
+  stopEma: { title: '止损 EMA 周期', body: '趋势防线均线周期（默认 EMA50）：收盘跌破该均线时将底仓与加仓全部清仓离场。' },
+  emaFast: { title: 'EMA 快线周期', body: '用于判定回踩补仓与偏离止盈的短期均线周期（默认 EMA21）。' },
+} as const
 
 // ── 主题感知配色（dark / day / night）─────────────────────────
 function useChartTheme() {
@@ -66,14 +91,6 @@ export default function SingleBacktest() {
   const [stopEma, setStopEma]         = useState(50)
   const [emaFast, setEmaFast]         = useState(21)
   const [entryMode, setEntryMode]     = useState<'rs_momentum' | 'ema_relaxed'>('rs_momentum')
-  const [allowMargin, setAllowMargin] = useState(false)
-  const [maxLeverage, setMaxLeverage] = useState(1.5)
-  const [marginRate, setMarginRate]   = useState(0.06)
-  const [retraceMaxLev, setRetraceMaxLev]     = useState(2.0)
-  const [retraceRsiBoost, setRetraceRsiBoost] = useState(false)
-  const [retraceLevels, setRetraceLevels]     = useState([
-    { thr: -12, lev: 0.4 }, { thr: -20, lev: 0.4 }, { thr: -28, lev: 0.4 },
-  ])
 
   const [taskId, setTaskId]   = useState<string | null>(null)
   const [status, setStatus]   = useState<string>('idle')
@@ -125,12 +142,6 @@ export default function SingleBacktest() {
         stop_ema_period: stopEma,
         ema_fast: emaFast,
         entry_mode: entryMode,
-        allow_margin: allowMargin,
-        max_leverage: maxLeverage,
-        margin_rate: marginRate,
-        retrace_max_leverage: retraceMaxLev,
-        retrace_rsi_boost: retraceRsiBoost,
-        retrace_levels: retraceLevels.map(l => [l.thr / 100, l.lev]),
       })
       setTaskId(r.task_id)
     } catch (e: any) {
@@ -155,17 +166,9 @@ export default function SingleBacktest() {
   return (
     <div className="space-y-4">
       {/* 标题 */}
-      <div>
+      <div className="flex items-center gap-2">
         <h1 className="text-lg font-semibold text-slate-200">单股回测 — EMA21 补仓策略</h1>
-        <p className="text-xs text-slate-500 mt-0.5">
-          底仓首次 RSMomentum 信号建仓 · 回踩 EMA21 ±{(touchTol*100).toFixed(0)}% 且 EMA21&gt;EMA{stopEma} 补 {(addSizeMult*100).toFixed(0)}% 底仓 ·
-          偏离 EMA21 &gt; {sellAtrMult}×ATR 卖加仓批次 · 跌破 EMA{stopEma} 全平
-        </p>
-        <p className="text-[11px] text-slate-500 mt-1">
-          对比口径：<span className="text-emerald-400">B&amp;H 同底仓</span>（用 base_pct × 资金做无脑持有，
-          与策略<em>同等暴露</em>，是公平基准）·
-          <span className="text-emerald-400">B&amp;H 满仓</span>（100% 持有，仅作上限参考，牛市单股常常无法被战胜）
-        </p>
+        <PageRuleTip title="单股回测策略与对比口径" items={SINGLE_BT_RULES} />
       </div>
 
       {/* 参数面板 */}
@@ -173,88 +176,26 @@ export default function SingleBacktest() {
         {/* 入场模式开关（显著） */}
         <div className="flex items-center gap-3 pb-2 border-b border-slate-700">
           <span className="text-xs text-slate-400">入场模式：</span>
-          <button onClick={() => setEntryMode('rs_momentum')}
-            className={`px-3 py-1 text-xs rounded transition-colors ${
-              entryMode === 'rs_momentum' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-400 hover:text-slate-200'}`}>
-            RSMomentum 严苛
-          </button>
-          <button onClick={() => setEntryMode('ema_relaxed')}
-            className={`px-3 py-1 text-xs rounded transition-colors ${
-              entryMode === 'ema_relaxed' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-400 hover:text-slate-200'}`}>
-            EMA 宽松 (close&gt;EMA21 且 EMA21&gt;EMA50)
-          </button>
-          <span className="text-[11px] text-slate-500 ml-2">
-            {entryMode === 'rs_momentum'
-              ? '5 条件同时满足才建仓，一年通常 1-3 次（信号稀缺）'
-              : 'EMA 多头排列即建仓，信号频次高 5-10 倍'}
-          </span>
+          <HoverTip title={SINGLE_TIPS.rsEntry.title} body={SINGLE_TIPS.rsEntry.body}>
+            <button onClick={() => setEntryMode('rs_momentum')}
+              className={`px-3 py-1 text-xs rounded transition-colors ${
+                entryMode === 'rs_momentum' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-400 hover:text-slate-200'}`}>
+              RSMomentum 严苛
+            </button>
+          </HoverTip>
+          <HoverTip title={SINGLE_TIPS.emaEntry.title} body={SINGLE_TIPS.emaEntry.body}>
+            <button onClick={() => setEntryMode('ema_relaxed')}
+              className={`px-3 py-1 text-xs rounded transition-colors ${
+                entryMode === 'ema_relaxed' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-400 hover:text-slate-200'}`}>
+              EMA 宽松 (close&gt;EMA21 且 EMA21&gt;EMA50)
+            </button>
+          </HoverTip>
         </div>
-        {/* 融资杠杆 — 牛市最猛打法（模拟）*/}
-        <div className="flex items-center gap-3 pb-2 border-b border-slate-700">
-          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-            <input type="checkbox" checked={allowMargin}
-              onChange={e => setAllowMargin(e.target.checked)}
-              className="accent-blue-500" />
-            允许融资杠杆
-          </label>
-          {allowMargin && (
-            <>
-              <span className="text-xs text-slate-400">最大杠杆</span>
-              <input type="number" step={0.1} min={1.0} max={3.0}
-                value={maxLeverage}
-                onChange={e => setMaxLeverage(Math.max(1.0, Number(e.target.value) || 1.0))}
-                className="w-20 bg-slate-700 border border-slate-600 rounded px-2 py-1 text-xs text-white font-mono focus:outline-none focus:border-blue-500" />
-              <span className="text-xs text-slate-400">×</span>
-              <span className="text-xs text-slate-400 ml-2">年化利率</span>
-              <input type="number" step={0.005} min={0} max={0.20}
-                value={marginRate}
-                onChange={e => setMarginRate(Math.max(0, Number(e.target.value) || 0))}
-                className="w-20 bg-slate-700 border border-slate-600 rounded px-2 py-1 text-xs text-white font-mono focus:outline-none focus:border-blue-500" />
-              <span className="text-xs text-slate-400">({(marginRate * 100).toFixed(1)}%)</span>
-              <span className="text-[11px] text-amber-400 ml-2">⚠ 模拟杠杆 — 实盘需 IBKR margin 账户，含爆仓风险</span>
-            </>
-          )}
-          {!allowMargin && (
-            <span className="text-[11px] text-slate-500">勾选后允许总持仓 &gt; 初始资金（融资买入），常用于牛市单股放大暴露</span>
-          )}
-        </div>
-        {/* 逢跌加仓(满仓+杠杆,只买不卖)— 单边牛股增厚 B&H 的对照策略 */}
-        <div className="flex items-center gap-3 pb-2 border-b border-slate-700 flex-wrap">
-          <span className="text-xs text-amber-300">逢跌加仓对照</span>
-          <span className="text-[11px] text-slate-500">满仓底仓 + 从峰值回撤 -12%/-20%/-28% 各加仓，只买不卖(退出靠人工看基本面)</span>
-          <span className="text-xs text-slate-400 ml-2">加仓杠杆上限</span>
-          <input type="number" step={0.1} min={1.0} max={3.0}
-            value={retraceMaxLev}
-            onChange={e => setRetraceMaxLev(Math.max(1.0, Number(e.target.value) || 1.0))}
-            className="w-20 bg-slate-700 border border-slate-600 rounded px-2 py-1 text-xs text-white font-mono focus:outline-none focus:border-blue-500" />
-          <span className="text-xs text-slate-400">×</span>
-          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer ml-2">
-            <input type="checkbox" checked={retraceRsiBoost}
-              onChange={e => setRetraceRsiBoost(e.target.checked)}
-              className="accent-amber-500" />
-            RSI&lt;40 超卖加码 ×1.5
-          </label>
-          <span className="text-xs text-slate-400 ml-2">回撤档</span>
-          {retraceLevels.map((l, idx) => (
-            <span key={idx} className="inline-flex items-center gap-1 text-[11px] text-slate-500">
-              <input type="number" step={1} max={0} value={l.thr}
-                onChange={e => setRetraceLevels(ls => ls.map((x, i) => i === idx ? { ...x, thr: Number(e.target.value) } : x))}
-                className="w-12 bg-slate-700 border border-slate-600 rounded px-1 py-0.5 text-white font-mono text-center focus:outline-none focus:border-blue-500" />
-              %加
-              <input type="number" step={0.1} min={0} value={l.lev}
-                onChange={e => setRetraceLevels(ls => ls.map((x, i) => i === idx ? { ...x, lev: Number(e.target.value) } : x))}
-                className="w-12 bg-slate-700 border border-slate-600 rounded px-1 py-0.5 text-white font-mono text-center focus:outline-none focus:border-blue-500" />
-              x
-            </span>
-          ))}
-        </div>
-        {/* 仓位预设 + 实时最大暴露指标 */}
+        {/* 仓位预设 + 实时最大暴露指标（纯现金 1x，不使用融资杠杆） */}
         <PositionPresetsRow
           basePct={basePct} addSizeMult={addSizeMult} maxAdds={maxAdds}
-          allowMargin={allowMargin} maxLeverage={maxLeverage}
           onApply={(p) => {
             setBasePct(p.base); setAddSizeMult(p.mult); setMaxAdds(p.adds)
-            setAllowMargin(p.margin); if (p.margin) setMaxLeverage(p.lev)
           }}
         />
         <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3">
@@ -267,13 +208,13 @@ export default function SingleBacktest() {
           <DatePicker value={start} onChange={setStart} label="开始日期" />
           <DatePicker value={end}   onChange={setEnd}   label="结束日期" />
           <NumInput label="初始资金" value={initialCash} onChange={setInitialCash} step={1000} />
-          <NumInput label="底仓占比" value={basePct} onChange={setBasePct} step={0.05} digits={2} />
-          <NumInput label="单次补仓倍数" value={addSizeMult} onChange={setAddSizeMult} step={0.1} digits={2} />
-          <NumInput label="最大补仓次数" value={maxAdds} onChange={v => setMaxAdds(Math.round(v))} step={1} digits={0} />
-          <NumInput label="EMA21 容差" value={touchTol} onChange={setTouchTol} step={0.005} digits={3} />
-          <NumInput label="偏离卖出 ATR×" value={sellAtrMult} onChange={setSellAtrMult} step={0.1} digits={2} />
-          <NumInput label="止损 EMA 周期" value={stopEma} onChange={v => setStopEma(Math.round(v))} step={5} digits={0} />
-          <NumInput label="EMA 快线周期" value={emaFast} onChange={v => setEmaFast(Math.round(v))} step={1} digits={0} />
+          <NumInput label="底仓占比" value={basePct} onChange={setBasePct} step={0.05} digits={2} tip={SINGLE_TIPS.basePct} />
+          <NumInput label="单次补仓倍数" value={addSizeMult} onChange={setAddSizeMult} step={0.1} digits={2} tip={SINGLE_TIPS.addMult} />
+          <NumInput label="最大补仓次数" value={maxAdds} onChange={v => setMaxAdds(Math.round(v))} step={1} digits={0} tip={SINGLE_TIPS.maxAdds} />
+          <NumInput label="EMA21 容差" value={touchTol} onChange={setTouchTol} step={0.005} digits={3} tip={SINGLE_TIPS.touchTol} />
+          <NumInput label="偏离卖出 ATR×" value={sellAtrMult} onChange={setSellAtrMult} step={0.1} digits={2} tip={SINGLE_TIPS.sellAtr} />
+          <NumInput label="止损 EMA 周期" value={stopEma} onChange={v => setStopEma(Math.round(v))} step={5} digits={0} tip={SINGLE_TIPS.stopEma} />
+          <NumInput label="EMA 快线周期" value={emaFast} onChange={v => setEmaFast(Math.round(v))} step={1} digits={0} tip={SINGLE_TIPS.emaFast} />
         </div>
         <div className="flex items-center gap-3">
           <button onClick={handleRun} disabled={running || !symbol.trim()}
@@ -343,12 +284,21 @@ export default function SingleBacktest() {
 
 // ── 子组件 ─────────────────────────────────────────────────────
 
-function NumInput({ label, value, onChange, step = 1, digits = 0 }: {
-  label: string; value: number; onChange: (v: number) => void; step?: number; digits?: number
+function NumInput({ label, value, onChange, step = 1, digits = 0, tip }: {
+  label: string; value: number; onChange: (v: number) => void; step?: number; digits?: number; tip?: { title: string; body: string }
 }) {
   return (
     <div>
-      <label className="text-xs text-slate-400 block mb-1">{label}</label>
+      {tip ? (
+        <HoverTip title={tip.title} body={tip.body} className="mb-1">
+          <label className="inline-flex items-center text-xs text-slate-400 cursor-help">
+            {label}
+            <TipHintIcon />
+          </label>
+        </HoverTip>
+      ) : (
+        <label className="text-xs text-slate-400 block mb-1">{label}</label>
+      )}
       <input type="number" value={digits === 0 ? value : Number(value.toFixed(digits))}
         step={step}
         onChange={e => {
@@ -363,51 +313,46 @@ function NumInput({ label, value, onChange, step = 1, digits = 0 }: {
 type PresetSpec = {
   key: string; label: string; hint: string
   base: number; mult: number; adds: number
-  margin: boolean; lev: number
 }
 
 const PRESETS: PresetSpec[] = [
   { key: 'cons',     label: '保守',        hint: '60% 上限，留大量现金',
-    base: 0.30, mult: 0.50, adds: 2, margin: false, lev: 1.0 },
+    base: 0.30, mult: 0.50, adds: 2 },
   { key: 'pyramid',  label: '金字塔标准',  hint: '50%底仓 + 2次0.5x补仓，刚好满仓',
-    base: 0.50, mult: 0.50, adds: 2, margin: false, lev: 1.0 },
+    base: 0.50, mult: 0.50, adds: 2 },
   { key: 'even',     label: '均匀加仓',    hint: '50%底仓 + 一次性补满',
-    base: 0.50, mult: 1.00, adds: 1, margin: false, lev: 1.0 },
-  { key: 'aggr',     label: '牛市激进',    hint: '满仓底仓 + 融资到 2x',
-    base: 1.00, mult: 0.50, adds: 2, margin: true,  lev: 2.0 },
-  { key: 'ultra',    label: '极激进',      hint: '满仓 + 融资到 3x（高风险）',
-    base: 1.00, mult: 1.00, adds: 2, margin: true,  lev: 3.0 },
+    base: 0.50, mult: 1.00, adds: 1 },
 ]
 
-function PositionPresetsRow({ basePct, addSizeMult, maxAdds, allowMargin, maxLeverage, onApply }: {
+function PositionPresetsRow({ basePct, addSizeMult, maxAdds, onApply }: {
   basePct: number; addSizeMult: number; maxAdds: number
-  allowMargin: boolean; maxLeverage: number
   onApply: (p: PresetSpec) => void
 }) {
   const exposure = basePct * (1 + maxAdds * addSizeMult)
-  const cap      = allowMargin ? maxLeverage : 1.0
-  const exceed   = exposure > cap + 1e-9
-  // 当前匹配哪个预设？
+  const exceed   = exposure > 1.0 + 1e-9
   const matched = PRESETS.find(p =>
     Math.abs(p.base - basePct) < 1e-3 &&
     Math.abs(p.mult - addSizeMult) < 1e-3 &&
-    p.adds === maxAdds &&
-    p.margin === allowMargin &&
-    (!p.margin || Math.abs(p.lev - maxLeverage) < 1e-3)
+    p.adds === maxAdds
   )?.key
   return (
     <div className="flex items-center gap-2 flex-wrap pb-2 border-b border-slate-700">
-      <span className="text-xs text-slate-400 mr-1">仓位预设：</span>
+      <span className="text-xs text-slate-400 mr-1">仓位预设（纯现金 1x）：</span>
       {PRESETS.map(p => (
-        <button key={p.key} onClick={() => onApply(p)}
-          title={`base=${(p.base*100).toFixed(0)}% · mult=${p.mult.toFixed(1)}× · adds=${p.adds} · ${p.margin ? `融资 ${p.lev}x` : '无杠杆'}\n${p.hint}`}
-          className={`px-2.5 py-1 text-xs rounded transition-colors ${
-            matched === p.key ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'}`}>
-          {p.label}
-        </button>
+        <HoverTip
+          key={p.key}
+          title={`${p.label}预设`}
+          body={`底仓 ${(p.base * 100).toFixed(0)}% · 补仓倍数 ${p.mult.toFixed(1)}× · 最多补仓 ${p.adds} 次（${p.hint}）`}
+        >
+          <button onClick={() => onApply(p)}
+            className={`px-2.5 py-1 text-xs rounded transition-colors ${
+              matched === p.key ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'}`}>
+            {p.label}
+          </button>
+        </HoverTip>
       ))}
       <span className="text-slate-700 mx-1">|</span>
-      <span className="text-xs text-slate-400">最大总暴露：</span>
+      <span className="text-xs text-slate-400">最大总仓位：</span>
       <span className={`text-sm font-mono font-semibold ${
         exceed ? 'text-amber-400' : exposure >= 1.0 ? 'text-emerald-400' : 'text-slate-200'}`}>
         {(exposure * 100).toFixed(0)}%
@@ -417,7 +362,7 @@ function PositionPresetsRow({ basePct, addSizeMult, maxAdds, allowMargin, maxLev
       </span>
       {exceed && (
         <span className="text-[11px] text-amber-400 ml-1">
-          ⚠ 超出{allowMargin ? `杠杆上限 ${cap.toFixed(1)}x` : '现金上限'}，补仓将静默失效 — {allowMargin ? '调大最大杠杆' : '勾选融资杠杆'}
+          ⚠ 超出现金上限 100%，超出部分补仓不会成交 — 请调低底仓占比、补仓倍数或次数
         </span>
       )}
     </div>
@@ -465,7 +410,6 @@ function ResultPanel({ data }: { data: any }) {
   const equity    = data.equity_curve || []
   const emaTrades = data.ema_trades   || []
   const rsTrades  = data.rs_trades    || []
-  const retraceTrades = data.retrace_trades || []
   const stats     = data.signal_stats || null
 
   return (
@@ -474,8 +418,8 @@ function ResultPanel({ data }: { data: any }) {
       {stats && <SignalStats stats={stats} />}
 
       {/* 指标对比卡片 */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-        {(['ema_pullback', 'retrace_add', 'rs_only', 'buy_hold_base', 'buy_hold', 'spy'] as const).map(key => {
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
+        {(['ema_pullback', 'rs_only', 'buy_hold_base', 'buy_hold', 'spy'] as const).map(key => {
           const s = summaries[key]
           if (!s) return null
           const tone = (s.total_return ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'
@@ -487,9 +431,6 @@ function ResultPanel({ data }: { data: any }) {
                 <div>最终 {fmtUsd(s.final_equity)}</div>
                 <div>Sharpe {s.sharpe != null ? s.sharpe.toFixed(2) : '—'} · 最大回撤 {pct(s.max_drawdown)}</div>
                 <div>交易 {s.num_trades} 次{s.win_rate != null ? ` · 胜率 ${(s.win_rate*100).toFixed(0)}%` : ''}</div>
-                {s.interest_paid != null && s.interest_paid > 0 && (
-                  <div className="text-amber-400">融资利息 -{fmtUsd(s.interest_paid)}</div>
-                )}
               </div>
             </div>
           )
@@ -507,7 +448,6 @@ function ResultPanel({ data }: { data: any }) {
         <TradeTable title="EMA21 补仓 — 交易明细" trades={emaTrades} />
         <TradeTable title="RSMomentum 纯策略 — 交易明细" trades={rsTrades} />
       </div>
-      <TradeTable title="逢跌加仓 — 加仓明细(满仓底仓 + 回撤分档加仓，只买不卖)" trades={retraceTrades} />
     </div>
   )
 }
@@ -523,8 +463,6 @@ function EquityChart({ equity }: { equity: any[] }) {
     xAxis: { type: 'category', data: equity.map(p => p.date), axisLabel: { color: c.axis, fontSize: 10 } },
     yAxis: { type: 'value', scale: true, axisLabel: { color: c.axis, fontSize: 10 }, splitLine: { lineStyle: { color: c.grid } } },
     series: [
-      { name: '逢跌加仓(满仓+杠杆)', type: 'line', smooth: true, symbol: 'none',
-        data: equity.map(p => p.retrace_equity), lineStyle: { color: '#fbbf24', width: 2.5 } },
       { name: 'EMA21 补仓', type: 'line', smooth: true, symbol: 'none',
         data: equity.map(p => p.ema_equity), lineStyle: { color: c.emaFast, width: 2 } },
       { name: 'RSMomentum',  type: 'line', smooth: true, symbol: 'none',

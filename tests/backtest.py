@@ -11,10 +11,14 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 from strategies.ma_crossover import MACrossover
+from core.universe import is_non_tradable_symbol
 
 
 def fetch_data(symbol: str, period: str = '5y') -> pd.DataFrame:
     """用 yfinance 拉日线数据，返回标准 OHLCV DataFrame"""
+    symbol = str(symbol or '').strip().upper()
+    if is_non_tradable_symbol(symbol):
+        raise ValueError(f'{symbol} 属于参考指数（如 VIX），不支持作为普通股票进行回测或交易')
     print(f"拉取 {symbol} 历史数据（{period}）...")
     df = yf.download(symbol, period=period, auto_adjust=True, progress=False)
     # 新版 yfinance 返回 MultiIndex 列，压平处理
@@ -140,9 +144,12 @@ def main():
     strategy = MACrossover(fast=args.fast, slow=args.slow)
 
     for symbol in args.symbol:
-        df = fetch_data(symbol, period=args.period)
+        sym = str(symbol or '').strip().upper()
+        if is_non_tradable_symbol(sym):
+            raise ValueError(f'{sym} 属于参考指数（如 VIX），不支持作为普通股票进行回测或交易')
+        df = fetch_data(sym, period=args.period)
         result = run_backtest(df, strategy, initial_cash=args.cash)
-        print_report(symbol, result)
+        print_report(sym, result)
 
 
 if __name__ == '__main__':

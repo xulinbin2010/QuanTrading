@@ -1,16 +1,20 @@
 """
-成交确认模块：查询今日 OPG 单成交情况，回写 MySQL，写日志。
+成交确认模块：查询今日自动交易订单成交情况，回写 SQLite，写日志。
 
 执行时机：
-  每天美东 9:35~10:00 之间运行一次（北京时间 晚 21:35~22:00）
-  OPG 单在 9:30 开盘撮合，5分钟后基本全部有结果。
+  每天美东 10:45 运行一次（夏令时北京 22:45 / 冬令时北京 23:45，配合 --cancel-unfilled-buys）
+  对早盘 10:15 提交的 DAY 限价买单：确认成交结果，并将 30 分钟内仍未成交的买单自动撤单（不追高）。
 
 用法：
-  uv run python confirm_fills.py                      # 确认今日成交
-  uv run python confirm_fills.py --date 2026-03-21    # 补确认历史某天
-  uv run python confirm_fills.py --debug              # 打印 IB 原始数据用于排查
+  uv run python confirm_fills.py                         # 确认今日成交（美东日期）
+  uv run python confirm_fills.py --cancel-unfilled-buys  # 确认成交并撤销超期未成交的当日自动买单
+  uv run python confirm_fills.py --date 2026-03-21       # 补确认历史某天（不撤单、不补仓）
+  uv run python confirm_fills.py --debug                 # 打印 IB 原始数据用于排查
 """
 import argparse
+import os
+import subprocess
+import sys
 from datetime import date, datetime
 from collections import defaultdict
 
@@ -18,11 +22,78 @@ from ib_insync import ExecutionFilter, Stock
 
 from core.connection import IBConnection
 from core.database  import Database
+from core.market_calendar import et_today
 from core.trading   import Trading
 from core.logger    import get_logger
 import config
 
 logger = get_logger('confirm_fills')
+
+
+def _flat_sell_symbols(ib, candidates: set[str]) -> set[str]:
+    """返回已确认完整卖出且 IB 实际持仓已归零的股票。
+
+    只把真实归零的仓位交给当日补仓流程，避免 OPG 限价单未成交时提前扩仓。
+    查询失败时保守返回空集合，不触发补仓。
+    """
+    if not candidates:
+        return set()
+
+    held: dict[str, float] = defaultdict(float)
+    try:
+        for position in ib.positions():
+            contract = getattr(position, 'contract', None)
+            if contract is None or getattr(contract, 'secType', 'STK') != 'STK':
+                continue
+            symbol = str(getattr(contract, 'symbol', '')).upper()
+            if symbol:
+                held[symbol] += float(position.position)
+    except Exception as e:
+        logger.warning(f'[补仓] 无法确认卖出后的实际持仓，跳过当日补仓：{e}')
+        return set()
+
+    # 美股整股交易，允许小于 0.5 的浮点误差；若仍有仓位或意外变成空头，均不释放。
+    return {
+        symbol for symbol in candidates
+        if abs(held.get(symbol.upper(), 0.0)) < 0.5
+    }
+
+
+def _is_today_trade_date(trade_date: str) -> bool:
+    """判断 trade_date 是否为当日（优先美东日期，并兼容本地日期单测）。"""
+    return trade_date in {
+        et_today().strftime('%Y-%m-%d'),
+        date.today().strftime('%Y-%m-%d'),
+    }
+
+
+def _run_same_day_replenish(symbols: set[str], trade_date: str) -> None:
+    """成交确认后触发一次当日 entry-only 补仓。
+
+    历史日期补确认不触发新交易；entry-only 子进程独立连接 IB，避免与本确认进程
+    共用连接，也避免完整 auto_trader 再次处理止损/待确认出场。
+    """
+    if not symbols or not _is_today_trade_date(trade_date):
+        return
+
+    root = os.path.dirname(os.path.abspath(__file__))
+    command = [
+        sys.executable,
+        os.path.join(root, 'auto_trader.py'),
+        '--run',
+        '--entries-only',
+    ]
+    symbol_text = ', '.join(sorted(symbols))
+    logger.info(f'[补仓] 已确认实际平仓：{symbol_text}，启动当日 entry-only 扫描')
+    try:
+        result = subprocess.run(command, cwd=root, check=False)
+    except Exception as e:
+        logger.error(f'[补仓] entry-only 扫描启动失败：{e}')
+        return
+    if result.returncode != 0:
+        logger.error(f'[补仓] entry-only 扫描失败，退出码 {result.returncode}')
+    else:
+        logger.info('[补仓] entry-only 扫描完成')
 
 
 def _fetch_ib_data(ib, debug: bool):
@@ -107,7 +178,7 @@ def _try_rebuy(trader, ib, db, symbol: str, qty: int, opg_limit: float):
         # ③ 取现价（reqHistoricalData，不依赖 Level1 行情订阅）
         bars = ib.reqHistoricalData(
             Stock(symbol, 'SMART', 'USD'), endDateTime='', durationStr='1 D',
-            barSizeStr='1 min', whatToShow='TRADES', useRTH=False,
+            barSizeSetting='1 min', whatToShow='TRADES', useRTH=False,
         )
         if not bars:
             logger.warning(f'[{symbol}] 取不到现价，放弃补单')
@@ -135,8 +206,30 @@ def _try_rebuy(trader, ib, db, symbol: str, qty: int, opg_limit: float):
         logger.error(f'[{symbol}] 补单失败：{e}')
 
 
-def run(trade_date: str, debug: bool = False):
-    logger.info(f'===== 成交确认开始  日期：{trade_date} =====')
+_ACTIVE_STATUSES = {'Submitted', 'PreSubmitted', 'PendingSubmit'}
+
+
+def _cancel_unfilled_buy(ib, db, trade, order_id: int, symbol: str,
+                         update_db: bool = True) -> bool:
+    """撤销超期未成交的当日自动限价买单（绝不撤 SELL 单或非 DB 登记的手工单）。"""
+    try:
+        ib.cancelOrder(trade.order)
+        ib.sleep(1)
+        if update_db:
+            db.update_order_fill(order_id, None, 0, 'Cancelled')
+        logger.warning(f'[{symbol}] 早盘限价买单超时未成交，已自动撤单（不追高）')
+        return True
+    except Exception as e:
+        logger.error(f'[{symbol}] 自动撤单失败（order_id={order_id}）：{e}')
+        return False
+
+
+def run(trade_date: str, debug: bool = False, cancel_unfilled_buys: bool = False):
+    logger.info(
+        f'===== 成交确认开始  日期：{trade_date}'
+        f'{"  [超时撤单模式]" if cancel_unfilled_buys else ""} ====='
+    )
+    can_cancel_today = cancel_unfilled_buys and _is_today_trade_date(trade_date)
 
     # ── 查询当天待确认订单 ───────────────────────────────────
     db = Database()
@@ -173,6 +266,7 @@ def run(trade_date: str, debug: bool = False):
     partial_count   = 0
     cancelled_count = 0
     unfilled_count  = 0
+    filled_sell_candidates: set[str] = set()
 
     for row in pending:
         db_id, symbol, action, order_type, qty, limit_price, order_id = row
@@ -193,15 +287,28 @@ def run(trade_date: str, debug: bool = False):
             )
             filled_count += 1
 
-            # 离线兜底：部分成交 → 补挂 DAY 限价单
+            if action == 'SELL' and not is_partial and int(filled_qty) >= int(qty):
+                filled_sell_candidates.add(symbol.upper())
+
+            # 离线兜底：部分成交处理
             if is_partial and action == 'BUY':
                 partial_count += 1
-                day_limit = round(fill['avg_price'] * (1 + config.MAX_ENTRY_SLIPPAGE), 2)
-                logger.warning(
-                    f'[{symbol}] 部分成交 {int(filled_qty)}/{int(qty)} 股，'
-                    f'补挂 DAY 限价买单 {remainder} 股 @ ${day_limit:.2f}'
-                )
-                trader.limit_buy(symbol, remainder, price=day_limit, tif='DAY')
+                if can_cancel_today and order_type == 'LMT':
+                    # 早盘超时确认：撤销剩余挂单，不补追已跑飞的剩余股数
+                    open_trade = trade_map.get(order_id)
+                    if open_trade and open_trade.orderStatus.status in _ACTIVE_STATUSES:
+                        _cancel_unfilled_buy(ib, db, open_trade, order_id, symbol, update_db=False)
+                    logger.warning(
+                        f'[{symbol}] 买入部分成交 {int(filled_qty)}/{int(qty)} 股，'
+                        f'已保留成交部分并放弃剩余 {remainder} 股（不追高）'
+                    )
+                else:
+                    day_limit = round(fill['avg_price'] * (1 + config.MAX_ENTRY_SLIPPAGE), 2)
+                    logger.warning(
+                        f'[{symbol}] 部分成交 {int(filled_qty)}/{int(qty)} 股，'
+                        f'补挂 DAY 限价买单 {remainder} 股 @ ${day_limit:.2f}'
+                    )
+                    trader.limit_buy(symbol, remainder, price=day_limit, tif='DAY')
             elif is_partial and action == 'SELL':
                 partial_count += 1
                 # 卖出部分成交 — 补挂 DAY 市价卖（确保剩余仓位能清掉）
@@ -218,6 +325,7 @@ def run(trade_date: str, debug: bool = False):
             status     = trade.orderStatus.status
             filled_qty = trade.orderStatus.filled
             avg_price  = trade.orderStatus.avgFillPrice
+            order_tif  = getattr(trade.order, 'tif', '')
 
             if status == 'Filled':
                 db.update_order_fill(order_id, avg_price, filled_qty, 'Filled')
@@ -226,21 +334,31 @@ def run(trade_date: str, debug: bool = False):
                     f'成交价 ${avg_price:.4f}  ✓ Filled (via trades)'
                 )
                 filled_count += 1
+                if action == 'SELL' and int(filled_qty) >= int(qty):
+                    filled_sell_candidates.add(symbol.upper())
 
             elif status in ('Cancelled', 'ApiCancelled', 'Inactive'):
                 db.update_order_fill(order_id, None, 0, status)
                 suffix = ''
-                if order_type == 'LMT' and limit_price:
+                if order_type == 'LMT' and limit_price and order_tif == 'OPG':
                     suffix = f'  （开盘价高于限价 ${limit_price:.2f}，OPG 保护生效）'
                 logger.warning(f'[{symbol}] {action} 未成交 — 状态：{status}{suffix}')
                 cancelled_count += 1
 
-                # OPG 买单完全未成交 → 盘中补 DAY 限价单（昨收+3% 上限，含防重复/仓位槽护栏）
-                if action == 'BUY' and order_type == 'LMT' and limit_price:
+                # 仅 OPG 买单完全未成交时才允许盘中补 DAY 限价单；DAY 限价买单已取消绝不二次追单
+                if action == 'BUY' and order_type == 'LMT' and limit_price and order_tif == 'OPG':
                     _try_rebuy(trader, ib, db, symbol, int(qty), limit_price)
 
+            elif (can_cancel_today and action == 'BUY' and order_type == 'LMT'
+                  and status in _ACTIVE_STATUSES):
+                # 早盘 DAY 限价买单超过 30 分钟仍未成交 → 自动撤单不追高
+                if _cancel_unfilled_buy(ib, db, trade, order_id, symbol, update_db=True):
+                    cancelled_count += 1
+                else:
+                    unfilled_count += 1
+
             else:
-                # Submitted / PreSubmitted：订单仍在途
+                # Submitted / PreSubmitted：订单仍在途（或为 SELL 单，不自动撤销）
                 logger.warning(f'[{symbol}] {action} 状态仍为 {status}，稍后再确认')
                 unfilled_count += 1
             continue
@@ -261,8 +379,17 @@ def run(trade_date: str, debug: bool = False):
     )
     logger.info('=' * 50)
 
+    # 只有订单完整成交且 IB 实际持仓已归零，才允许当日补仓。
+    if filled_sell_candidates:
+        ib.sleep(1)
+    closed_sell_symbols = _flat_sell_symbols(ib, filled_sell_candidates)
+    if filled_sell_candidates and not closed_sell_symbols:
+        logger.info('[补仓] 卖出订单虽已成交，但实际持仓未确认归零，暂不补仓')
+
     conn.disconnect()
     db.close()
+
+    _run_same_day_replenish(closed_sell_symbols, trade_date)
 
     # 发送成交通知（若已配置 NOTIFY_EMAIL_TO）
     try:
@@ -270,7 +397,7 @@ def run(trade_date: str, debug: bool = False):
         filled_rows    = [{'symbol': r[1], 'action': r[2], 'qty': r[3]} for r in pending[:filled_count]]
         cancelled_rows = []
         unfilled_rows  = []
-        send_fill_summary(filled_rows, cancelled_rows, unfilled_rows, target_date=target_date)
+        send_fill_summary(filled_rows, cancelled_rows, unfilled_rows, target_date=trade_date)
     except Exception:
         pass
 
@@ -278,15 +405,19 @@ def run(trade_date: str, debug: bool = False):
 def main():
     parser = argparse.ArgumentParser(description='IB 成交确认')
     parser.add_argument(
-        '--date', default=date.today().strftime('%Y-%m-%d'),
-        help='确认日期 YYYY-MM-DD（默认今天）'
+        '--date', default=et_today().strftime('%Y-%m-%d'),
+        help='确认日期 YYYY-MM-DD（默认美东今日）'
+    )
+    parser.add_argument(
+        '--cancel-unfilled-buys', action='store_true',
+        help='撤销当日超期未成交的自动 BUY LMT 挂单（不撤 SELL 单和手工单；历史日期不生效）'
     )
     parser.add_argument(
         '--debug', action='store_true',
         help='打印 IB 原始数据，用于排查成交未识别问题'
     )
     args = parser.parse_args()
-    run(args.date, debug=args.debug)
+    run(args.date, debug=args.debug, cancel_unfilled_buys=args.cancel_unfilled_buys)
 
 
 if __name__ == '__main__':

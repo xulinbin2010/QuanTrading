@@ -1,4 +1,4 @@
-"""韩国 / 美国杠杆产品与融资压力监控。
+"""美股杠杆产品与融资压力监控。
 
 目标不是做一个普通 ETF 涨跌榜，而是拆开两个容易混淆的状态：
 
@@ -7,8 +7,6 @@
 
 行情由 yfinance 批量下载，属于免费源（盘中可能延迟，成交量为 forming bar）。
 美国融资余额来自 FINRA 官方月度 Margin Statistics。
-韩国信用融资优先读取用户配置的官方 data.go.kr/KOFIA JSON API；未配置时明确返回 unavailable，
-不使用新闻数字或第三方估算值冒充官方时序。
 """
 from __future__ import annotations
 
@@ -16,7 +14,6 @@ import io
 import json
 import logging
 import math
-import os
 import threading
 import time
 from dataclasses import dataclass, asdict
@@ -33,17 +30,24 @@ _logger = logging.getLogger(__name__)
 
 _CACHE_FILE = Path("data/.leverage_monitor_cache.json")
 _HISTORY_FILE = Path("data/.leverage_monitor_history.json")
+_FINRA_CACHE_FILE = Path("data/.finra_margin_cache.json")
 _CACHE_TTL_SECONDS = 15 * 60
+_FINRA_CACHE_TTL_SECONDS = 7 * 86400  # FINRA 融资余额为月度数据，本地缓存 7 天避免每次下载 18s 超时
 _HISTORY_LIMIT = 480
-METHODOLOGY_VERSION = "2.0"
+METHODOLOGY_VERSION = "2.1"
 _LOCK = threading.Lock()
-_MEM_CACHE: tuple[float, dict[str, Any]] | None = None
+# (loaded_ts, disk_mtime, payload)
+_MEM_CACHE: tuple[float, float, dict[str, Any]] | None = None
+
+
+def invalidate_cache() -> None:
+    """清内存缓存，下次读取时自动加载磁盘最新快照。"""
+    global _MEM_CACHE
+    with _LOCK:
+        _MEM_CACHE = None
 
 FINRA_URL = "https://www.finra.org/rules-guidance/key-topics/margin-accounts/margin-statistics"
 FINRA_HISTORY_XLSX = "https://www.finra.org/sites/default/files/2021-03/margin-statistics.xlsx"
-KOREA_OFFICIAL_URL = (
-    "https://www.data.go.kr/data/15094809/openapi.do"
-)
 
 
 @dataclass(frozen=True)
@@ -81,10 +85,6 @@ PRODUCTS: tuple[LeveragedProduct, ...] = (
     LeveragedProduct("ARMG", "Leverage Shares 2x Long ARM", "US", 2.0, "ARM", "单股·ARM", "Leverage Shares"),
     LeveragedProduct("RAM", "T-REX 2x Long DRAM", "US", 2.0, "DRAM", "存储·DRAM", "T-REX"),
     LeveragedProduct("BITX", "2x Bitcoin Strategy ETF", "US", 2.0, "BTC-USD", "加密资产", "Volatility Shares"),
-    LeveragedProduct("122630.KS", "KODEX 레버리지", "KR", 2.0, "069500.KS", "KOSPI200", "Samsung"),
-    LeveragedProduct("252670.KS", "KODEX 200선물인버스2X", "KR", -2.0, "069500.KS", "KOSPI200", "Samsung"),
-    LeveragedProduct("233740.KS", "KODEX 코스닥150레버리지", "KR", 2.0, "229200.KS", "KOSDAQ150", "Samsung"),
-    LeveragedProduct("251340.KS", "KODEX 코스닥150선물인버스", "KR", -1.0, "229200.KS", "KOSDAQ150", "Samsung"),
 )
 
 _KNOWN_LEVERAGE = {product.symbol.upper(): abs(product.leverage) for product in PRODUCTS}
@@ -96,8 +96,6 @@ def known_leverage_for(symbol: str) -> float:
     注册表只增不自动删，避免一次行情失败把产品误判为失效。
     """
     key = str(symbol).upper()
-    if key not in _KNOWN_LEVERAGE and key.isdigit() and len(key) == 6:
-        key = f"{key}.KS"
     return float(_KNOWN_LEVERAGE.get(key, 1.0))
 
 
@@ -188,12 +186,8 @@ def _download_prices(symbols: list[str]) -> dict[str, pd.DataFrame]:
 
 
 def _session_progress(market: str, latest_index: Any) -> tuple[float, bool]:
-    """返回当日交易时段完成比例，以及 latest bar 是否仍是 forming bar。"""
-    tz_name, open_min, close_min = (
-        ("America/New_York", 9 * 60 + 30, 16 * 60)
-        if market == "US"
-        else ("Asia/Seoul", 9 * 60, 15 * 60 + 30)
-    )
+    """返回美股当日交易时段完成比例，以及 latest bar 是否仍是 forming bar。"""
+    tz_name, open_min, close_min = ("America/New_York", 9 * 60 + 30, 16 * 60)
     now = datetime.now(ZoneInfo(tz_name))
     try:
         latest_date = pd.Timestamp(latest_index).date()
@@ -279,7 +273,7 @@ def _product_row(product: LeveragedProduct, prices: dict[str, pd.DataFrame]) -> 
         "direction": "long" if product.leverage > 0 else "inverse",
         "latest_date": pd.Timestamp(close.index[-1]).strftime("%Y-%m-%d"),
         "price": _finite(close.iloc[-1], 4),
-        "currency": "USD" if product.market == "US" else "KRW",
+        "currency": "USD",
         "ret_1d": _finite(ret_1d, 6),
         "ret_5d": _finite(_return(close, 5), 6),
         "ret_20d": _finite(_return(close, 20), 6),
@@ -495,7 +489,38 @@ def _funding_stats(
     }
 
 
-def _fetch_us_margin() -> dict[str, Any]:
+def _read_finra_cache() -> dict[str, Any] | None:
+    try:
+        raw = json.loads(_FINRA_CACHE_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except Exception:
+        pass
+    return None
+
+
+def _write_finra_cache(payload: dict[str, Any]) -> None:
+    try:
+        _FINRA_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        wrapped = dict(payload)
+        wrapped["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        _FINRA_CACHE_FILE.write_text(
+            json.dumps(_json_safe(wrapped), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        _logger.warning("[LeverageMonitor] 写 FINRA 缓存失败：%s", exc)
+
+
+def _fetch_us_margin(force: bool = False) -> dict[str, Any]:
+    cached = _read_finra_cache()
+    if not force and cached and cached.get("available"):
+        fetched_ts = pd.to_datetime(cached.get("fetched_at"), utc=True, errors="coerce")
+        if not pd.isna(fetched_ts):
+            age = (pd.Timestamp.now(tz="UTC") - fetched_ts).total_seconds()
+            if age < _FINRA_CACHE_TTL_SECONDS:
+                return cached
+
     try:
         response = requests.get(
             FINRA_HISTORY_XLSX,
@@ -517,6 +542,8 @@ def _fetch_us_margin() -> dict[str, Any]:
             response.raise_for_status()
             history = _parse_finra_html(response.text)
         except Exception as html_exc:
+            if cached and cached.get("available"):
+                return cached
             return {
                 "available": False,
                 "source": "FINRA",
@@ -534,8 +561,11 @@ def _fetch_us_margin() -> dict[str, Any]:
             label="美国客户证券融资借方余额",
         )
         result["publication_lag"] = "月末统计，通常次月第三周发布"
+        _write_finra_cache(result)
         return result
     except Exception as exc:
+        if cached and cached.get("available"):
+            return cached
         return {
             "available": False,
             "source": "FINRA",
@@ -545,184 +575,37 @@ def _fetch_us_margin() -> dict[str, Any]:
         }
 
 
-def _find_items(payload: Any) -> list[dict[str, Any]]:
-    """兼容 data.go.kr 常见 response.body.items.item 和直接数组两种 JSON。"""
-    if isinstance(payload, list):
-        return [x for x in payload if isinstance(x, dict)]
-    if not isinstance(payload, dict):
-        return []
-    for key in ("item", "items", "data", "list", "result"):
-        value = payload.get(key)
-        if isinstance(value, list):
-            return [x for x in value if isinstance(x, dict)]
-        if isinstance(value, dict):
-            nested = _find_items(value)
-            if nested:
-                return nested
-    for value in payload.values():
-        if isinstance(value, (dict, list)):
-            nested = _find_items(value)
-            if nested:
-                return nested
-    return []
-
-
-def _parse_korea_margin_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    date_keys = ("basDt", "date", "trdDd", "stndDt", "일자", "기준일")
-    total_keys = (
-        "crdtLoanBal", "creditBalance", "totalBalance", "totAmt",
-        "신용거래융자", "신용공여잔고", "합계",
-    )
-    kospi_keys = ("kospi", "kospiBalance", "유가증권")
-    kosdaq_keys = ("kosdaq", "kosdaqBalance", "코스닥")
-
-    def pick(item: dict[str, Any], keys: tuple[str, ...]) -> Any:
-        lowered = {str(k).lower(): v for k, v in item.items()}
-        for key in keys:
-            if key in item:
-                return item[key]
-            if key.lower() in lowered:
-                return lowered[key.lower()]
-        return None
-
-    def numeric(value: Any) -> float | None:
-        if value is None:
-            return None
-        return _finite(str(value).replace(",", "").replace("억원", "").strip())
-
-    rows: list[dict[str, Any]] = []
-    for item in items:
-        raw_date = pick(item, date_keys)
-        parsed_date = pd.to_datetime(str(raw_date), errors="coerce")
-        total = numeric(pick(item, total_keys))
-        kospi = numeric(pick(item, kospi_keys))
-        kosdaq = numeric(pick(item, kosdaq_keys))
-        if total is None and kospi is not None and kosdaq is not None:
-            total = kospi + kosdaq
-        if pd.isna(parsed_date) or total is None:
-            continue
-        rows.append({
-            "date": parsed_date.strftime("%Y-%m-%d"),
-            "credit_krw_100m": total,
-            "kospi_krw_100m": kospi,
-            "kosdaq_krw_100m": kosdaq,
-        })
-    dedup = {row["date"]: row for row in rows}
-    return [dedup[key] for key in sorted(dedup)]
-
-
-def _fetch_korea_margin() -> dict[str, Any]:
-    """读取官方接口。
-
-    配置方式（均放 .env，不进 git）：
-      KOREA_MARGIN_API_URL=https://apis.data.go.kr/.../operation
-      DATA_GO_KR_SERVICE_KEY=...
-
-    API URL 由 data.go.kr「金融委员会_金融投资协会综合统计信息」申请后复制。
-    不把尚未确认的 operation path 硬编码进项目，避免接口调整后静默抓错表。
-    """
-    url = os.getenv("KOREA_MARGIN_API_URL", "").strip()
-    key = os.getenv("DATA_GO_KR_SERVICE_KEY", "").strip()
-    if not url or not key:
-        return {
-            "available": False,
-            "source": "KOFIA / data.go.kr",
-            "source_url": KOREA_OFFICIAL_URL,
-            "frequency": "daily",
-            "error": "未配置官方 API",
-            "setup_required": True,
-            "setup_hint": "在 .env 配置 KOREA_MARGIN_API_URL 与 DATA_GO_KR_SERVICE_KEY",
-        }
-    try:
-        extra_params: dict[str, Any] = {}
-        raw_extra = os.getenv("KOREA_MARGIN_API_PARAMS_JSON", "").strip()
-        if raw_extra:
-            parsed_extra = json.loads(raw_extra)
-            if isinstance(parsed_extra, dict):
-                extra_params = parsed_extra
-        response = requests.get(
-            url,
-            params={
-                "serviceKey": key,
-                "pageNo": 1,
-                "numOfRows": 120,
-                "resultType": "json",
-                **extra_params,
-            },
-            timeout=18,
-        )
-        response.raise_for_status()
-        items = _find_items(response.json())
-        history = _parse_korea_margin_items(items)
-        result = _funding_stats(
-            history,
-            value_key="credit_krw_100m",
-            source="KOFIA / data.go.kr",
-            source_url=KOREA_OFFICIAL_URL,
-            unit="KRW 100 million",
-            label="韩国信用交易融资余额",
-        )
-        result["publication_lag"] = "官方日度数据，以接口返回的基准日为准"
-        return result
-    except Exception as exc:
-        return {
-            "available": False,
-            "source": "KOFIA / data.go.kr",
-            "source_url": KOREA_OFFICIAL_URL,
-            "frequency": "daily",
-            "error": str(exc),
-        }
-
-
 def _load_personal_snapshot() -> dict[str, Any]:
-    """读取本地实盘诊断快照，生成不依赖模型的个人账户风险指标。"""
+    """读取本地模拟盘当前持仓，生成不依赖券商的组合杠杆与暴露指标。"""
     try:
-        from web.services import account_doctor_svc
+        from web.services import paper_portfolio_svc
 
-        saved = account_doctor_svc.get_latest() or {}
+        summary = paper_portfolio_svc.get_summary(include_preview=False) or {}
     except Exception as exc:
-        return {"available": False, "error": f"读取实盘诊断失败：{exc}"}
-    account = saved.get("account") or {}
-    positions = saved.get("positions") or []
-    net_liq = _finite(account.get("net_liq"))
-    if not net_liq or net_liq <= 0:
+        return {"available": False, "error": f"读取模拟盘失败：{exc}"}
+    metrics = summary.get("metrics") or {}
+    positions = summary.get("positions") or []
+    net_liq = _finite(metrics.get("net_liquidation"))
+    if not net_liq or net_liq <= 0 or not positions:
         return {
             "available": False,
-            "error": "尚无有效实盘诊断快照",
-            "setup_hint": "先在「实盘诊断」粘贴并确认账户与持仓",
+            "error": "当前模拟盘暂无持仓",
+            "setup_hint": "可在「持仓总览」推进模拟盘后查看组合杠杆暴露",
         }
 
-    gross_long = _finite(account.get("gross_long")) or sum(
-        float(_finite(p.get("market_value_usd")) or 0) for p in positions
-    )
-    maint = _finite(account.get("maint_margin"))
-    excess = _finite(account.get("excess_liquidity"))
-    settled_cash = _finite(account.get("settled_cash"))
-    equity_with_loan = (
-        maint + excess
-        if maint is not None and excess is not None
-        else net_liq
-    )
-    cushion = excess / equity_with_loan if excess is not None and equity_with_loan else None
+    gross_long = sum(float(_finite(p.get("market_value")) or 0) for p in positions)
+    settled_cash = _finite(metrics.get("cash"))
+    equity_with_loan = net_liq
+    cushion = (settled_cash / net_liq) if (settled_cash is not None and net_liq > 0) else None
 
     total_exposure = 0.0
     embedded_extra = 0.0
-    market_exposure = {"US": 0.0, "KR": 0.0}
     leveraged_positions: list[dict[str, Any]] = []
     for row in positions:
         symbol = str(row.get("symbol") or "").upper()
-        market_value = float(_finite(row.get("market_value_usd")) or 0)
-        saved_leverage = abs(float(_finite(row.get("leverage_factor")) or 1.0))
-        leverage = max(saved_leverage, known_leverage_for(symbol))
+        market_value = float(_finite(row.get("market_value")) or 0)
+        leverage = known_leverage_for(symbol)
         exposure = market_value * leverage
-        market = (
-            "KR"
-            if str(row.get("currency") or "").upper() == "KRW"
-            or symbol.endswith(".KS")
-            or symbol.isdigit()
-            else "US"
-        )
-        market_exposure[market] += exposure
         total_exposure += exposure
         embedded_extra += market_value * max(leverage - 1.0, 0.0)
         if leverage > 1:
@@ -732,33 +615,20 @@ def _load_personal_snapshot() -> dict[str, Any]:
                 "leverage": leverage,
                 "exposure_usd": round(exposure, 2),
             })
-    market_total = sum(market_exposure.values())
-    market_weights = {
-        market: round(value / market_total, 4) if market_total else 0.0
-        for market, value in market_exposure.items()
-    }
+    market_weights = {"US": 1.0 if total_exposure else 0.0}
 
     debt = max(-(settled_cash or 0), 0.0)
     margin_cushion_pct = cushion * 100 if cushion is not None else None
-    if margin_cushion_pct is None:
-        pressure_level = "unknown"
-    elif margin_cushion_pct < 15:
-        pressure_level = "critical"
-    elif margin_cushion_pct < 25:
-        pressure_level = "high"
-    elif margin_cushion_pct < 35:
-        pressure_level = "mid"
-    else:
-        pressure_level = "low"
+    pressure_level = "low" if (margin_cushion_pct is not None and margin_cushion_pct >= 15) else "unknown"
 
     return {
         "available": True,
-        "source": "本地实盘诊断快照",
-        "as_of": saved.get("as_of"),
+        "source": "本地模拟盘持仓",
+        "as_of": metrics.get("as_of_date"),
         "net_liq": round(net_liq, 2),
         "gross_long": round(gross_long, 2),
-        "maint_margin": _finite(maint, 2),
-        "excess_liquidity": _finite(excess, 2),
+        "maint_margin": None,
+        "excess_liquidity": _finite(settled_cash, 2),
         "equity_with_loan": _finite(equity_with_loan, 2),
         "margin_cushion_pct": _finite(margin_cushion_pct, 1),
         "pressure_level": pressure_level,
@@ -770,33 +640,8 @@ def _load_personal_snapshot() -> dict[str, Any]:
         "effective_leverage": round(total_exposure / net_liq, 3),
         "market_weights": market_weights,
         "leveraged_positions": leveraged_positions,
-        "stress_trigger_shock": (saved.get("stress") or {}).get("trigger_shock"),
+        "stress_trigger_shock": None,
     }
-
-
-def _weighted_score(
-    values: dict[str, float | None],
-    weights: dict[str, float] | None,
-    *,
-    fallback: str,
-) -> tuple[float | None, str]:
-    valid = {key: float(value) for key, value in values.items() if value is not None}
-    if not valid:
-        return None, "unavailable"
-    if weights:
-        usable = {
-            key: max(float(weights.get(key.upper(), 0)), 0.0)
-            for key in valid
-        }
-        total = sum(usable.values())
-        if total > 0:
-            return (
-                round(sum(valid[key] * usable[key] for key in valid) / total, 1),
-                "personal_exposure_weighted",
-            )
-    if fallback == "max":
-        return round(max(valid.values()), 1), "worst_market"
-    return round(sum(valid.values()) / len(valid), 1), "available_market_mean"
 
 
 def _state_summary(
@@ -804,42 +649,28 @@ def _state_summary(
     funding: dict[str, dict[str, Any]],
     personal: dict[str, Any],
 ) -> dict[str, Any]:
-    weights = personal.get("market_weights") if personal.get("available") else None
-    trigger, trigger_method = _weighted_score(
-        {
-            "US": markets["us"].get("unwind_score"),
-            "KR": markets["kr"].get("unwind_score"),
-        },
-        weights,
-        fallback="max",
+    us_market = markets.get("us") or {}
+    us_funding = funding.get("us") or {}
+    trigger = (
+        round(float(us_market["unwind_score"]), 1)
+        if us_market.get("unwind_score") is not None
+        else None
     )
-    crowding, crowding_method = _weighted_score(
-        {
-            "US": funding["us"].get("crowding_score") if funding["us"].get("available") else None,
-            "KR": funding["kr"].get("crowding_score") if funding["kr"].get("available") else None,
-        },
-        weights,
-        fallback="mean",
+    trigger_method = "us_market" if trigger is not None else "unavailable"
+    crowding = (
+        round(float(us_funding["crowding_score"]), 1)
+        if (us_funding.get("available") and us_funding.get("crowding_score") is not None)
+        else None
     )
-    trigger_coverage, _ = _weighted_score(
-        {
-            "US": markets["us"].get("evidence_coverage"),
-            "KR": markets["kr"].get("evidence_coverage"),
-        },
-        weights,
-        fallback="mean",
+    crowding_method = "us_funding" if crowding is not None else "unavailable"
+    trigger_coverage = (
+        float(us_market["evidence_coverage"])
+        if us_market.get("evidence_coverage") is not None
+        else 0.0
     )
-    funding_coverage = 0.0
-    if weights:
-        funding_coverage = sum(
-            float(weights.get(market, 0))
-            for market, key in (("US", "us"), ("KR", "kr"))
-            if funding[key].get("available")
-        ) * 100
-    else:
-        funding_coverage = sum(1 for key in ("us", "kr") if funding[key].get("available")) / 2 * 100
+    funding_coverage = 100.0 if us_funding.get("available") else 0.0
     coverage = (
-        round((trigger_coverage or 0) * 0.75 + funding_coverage * 0.25, 1)
+        round(trigger_coverage * 0.75 + funding_coverage * 0.25, 1)
         if trigger is not None
         else 0.0
     )
@@ -860,12 +691,7 @@ def _state_summary(
     else:
         state, state_label, level = "normal", "正常", "low"
 
-    market_scores = {
-        "US": markets["us"].get("unwind_score"),
-        "KR": markets["kr"].get("unwind_score"),
-    }
-    available_scores = {key: value for key, value in market_scores.items() if value is not None}
-    dominant_market = max(available_scores, key=available_scores.get) if available_scores else None
+    dominant_market = "US" if trigger is not None else None
     return {
         # 旧字段保留给统一风险驾驶舱使用。
         "unwind_score": trigger,
@@ -920,7 +746,7 @@ def _evidence_ledger(
     personal: dict[str, Any],
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for market, key in (("US", "us"), ("KR", "kr")):
+    for market, key in (("US", "us"),):
         aggregate = markets[key]
         for component in aggregate.get("score_components") or []:
             ratio = (
@@ -1015,7 +841,6 @@ def _history_append(payload: dict[str, Any]) -> list[dict[str, Any]]:
         "confidence": summary.get("confidence"),
         "evidence_coverage": summary.get("evidence_coverage"),
         "us_trigger": (payload.get("markets") or {}).get("us", {}).get("unwind_score"),
-        "kr_trigger": (payload.get("markets") or {}).get("kr", {}).get("unwind_score"),
         "margin_cushion_pct": personal.get("margin_cushion_pct"),
         "effective_leverage": personal.get("effective_leverage"),
         "methodology_version": payload.get("methodology_version"),
@@ -1034,7 +859,7 @@ def _history_append(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return history
 
 
-def _build_dashboard() -> dict[str, Any]:
+def _build_dashboard(force_finra: bool = False) -> dict[str, Any]:
     requested = sorted({p.symbol for p in PRODUCTS} | {p.benchmark for p in PRODUCTS})
     market_error: str | None = None
     try:
@@ -1044,15 +869,12 @@ def _build_dashboard() -> dict[str, Any]:
         market_error = str(exc)
 
     funding = {
-        "us": _fetch_us_margin(),
-        "kr": _fetch_korea_margin(),
+        "us": _fetch_us_margin(force=force_finra),
     }
     rows = [_product_row(product, prices) for product in PRODUCTS]
     us_rows = [row for row in rows if row["market"] == "US"]
-    kr_rows = [row for row in rows if row["market"] == "KR"]
     markets = {
         "us": _market_aggregate(us_rows, funding["us"]),
-        "kr": _market_aggregate(kr_rows, funding["kr"]),
     }
     personal = _load_personal_snapshot()
     summary = _state_summary(markets, funding, personal)
@@ -1085,11 +907,6 @@ def _build_dashboard() -> dict[str, Any]:
                 "frequency": "monthly",
             },
             {
-                "name": "KOFIA / data.go.kr 信用公与余额",
-                "url": KOREA_OFFICIAL_URL,
-                "frequency": "daily",
-            },
-            {
                 "name": "Yahoo Finance market data",
                 "url": "https://finance.yahoo.com/",
                 "frequency": "delayed / daily forming bar",
@@ -1103,10 +920,10 @@ def _build_dashboard() -> dict[str, Any]:
 
 
 def _with_current_personal(payload: dict[str, Any]) -> dict[str, Any]:
-    """市场 cache 可复用，但账户快照每次读取，避免新诊断被 15 分钟 cache 遮住。"""
+    """市场 cache 可复用，但模拟盘快照每次读取，确保状态变更实时反映。"""
     markets = payload.get("markets") or {}
     funding = payload.get("funding") or {}
-    if not all(key in markets for key in ("us", "kr")) or not all(key in funding for key in ("us", "kr")):
+    if "us" not in markets or "us" not in funding:
         return payload
     refreshed = dict(payload)
     personal = _load_personal_snapshot()
@@ -1118,45 +935,93 @@ def _with_current_personal(payload: dict[str, Any]) -> dict[str, Any]:
     return refreshed
 
 
-def get_dashboard(force: bool = False) -> dict[str, Any]:
-    """返回杠杆压力 dashboard；15 分钟缓存，网络失败时退回最近成功缓存。"""
+def _disk_mtime() -> float:
+    try:
+        return _CACHE_FILE.stat().st_mtime if _CACHE_FILE.exists() else 0.0
+    except Exception:
+        return 0.0
+
+
+def _empty_placeholder_dashboard() -> dict[str, Any]:
+    """首次无本地磁盘缓存时的轻量占位响应（绝不在页面打开时同步阻塞联网）。"""
+    funding_us = _read_finra_cache() or {
+        "available": False,
+        "source": "FINRA",
+        "source_url": FINRA_URL,
+        "frequency": "monthly",
+    }
+    funding = {"us": funding_us}
+    rows = [_product_row(product, {}) for product in PRODUCTS]
+    markets = {"us": _market_aggregate(rows, funding_us)}
+    personal = _load_personal_snapshot()
+    summary = _state_summary(markets, funding, personal)
+    posture = _risk_posture(summary, personal)
+    return _json_safe({
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "market_data_source": "yfinance",
+        "market_data_quality": "uninitialized",
+        "is_stale": True,
+        "stale_reason": "尚未生成杠杆压力快照，请前往「任务调度」运行「风险快照预热」",
+        "summary": summary,
+        "posture": posture,
+        "personal": personal,
+        "markets": markets,
+        "funding": funding,
+        "evidence": _evidence_ledger(markets, funding, personal),
+        "products": rows,
+        "history": _read_history(),
+        "sources": [
+            {"name": "FINRA Margin Statistics", "url": FINRA_URL, "frequency": "monthly"},
+            {"name": "Yahoo Finance market data", "url": "https://finance.yahoo.com/", "frequency": "delayed / daily forming bar"},
+        ],
+        "warnings": [],
+        "methodology_version": METHODOLOGY_VERSION,
+    })
+
+
+def get_dashboard(force: bool = False, *, force_finra: bool = False) -> dict[str, Any]:
+    """返回杠杆压力 dashboard。
+
+    - force=False（页面打开）：严格纯本地缓存秒开（自动感知定时任务更新后的磁盘 mtime），绝不阻塞联网；
+    - force=True（手动「全部刷新」或定时任务 `risk_snapshot`）：联网拉取最新行情并落盘（FINRA 默认复用 7 天缓存）。
+    """
     global _MEM_CACHE
     now = time.time()
-    if not force and _MEM_CACHE and now - _MEM_CACHE[0] < _CACHE_TTL_SECONDS:
-        return _with_current_personal(_MEM_CACHE[1])
+    cur_mtime = _disk_mtime()
+
+    if not force:
+        if _MEM_CACHE and _MEM_CACHE[1] == cur_mtime and cur_mtime > 0:
+            return _with_current_personal(_MEM_CACHE[2])
+        disk = _read_disk_cache()
+        if disk and disk.get("methodology_version") == METHODOLOGY_VERSION:
+            _MEM_CACHE = (now, cur_mtime, disk)
+            return _with_current_personal(disk)
+        return _empty_placeholder_dashboard()
 
     disk = _read_disk_cache()
-    # 方法升级后旧 cache 缺少二维状态、账户关联和证据质量字段，不能继续冒充新结果。
     if disk and disk.get("methodology_version") != METHODOLOGY_VERSION:
         disk = None
-    if not force and disk:
-        generated = pd.to_datetime(disk.get("generated_at"), utc=True, errors="coerce")
-        if not pd.isna(generated) and (pd.Timestamp.now(tz="UTC") - generated).total_seconds() < _CACHE_TTL_SECONDS:
-            _MEM_CACHE = (now, disk)
-            return _with_current_personal(disk)
 
     with _LOCK:
-        if not force and _MEM_CACHE and now - _MEM_CACHE[0] < _CACHE_TTL_SECONDS:
-            return _with_current_personal(_MEM_CACHE[1])
         try:
-            payload = _json_safe(_build_dashboard())
+            payload = _json_safe(_build_dashboard(force_finra=force_finra))
             usable = any(row.get("available") for row in payload.get("products", []))
             if not usable and disk:
                 fallback = dict(disk)
                 fallback["is_stale"] = True
                 fallback["stale_reason"] = "本次行情不可用，展示最近成功缓存"
-                _MEM_CACHE = (time.time(), fallback)
+                _MEM_CACHE = (time.time(), _disk_mtime(), fallback)
                 return _with_current_personal(fallback)
-            _MEM_CACHE = (time.time(), payload)
             if usable:
                 _write_disk_cache(payload)
+            _MEM_CACHE = (time.time(), _disk_mtime(), payload)
             return payload
         except Exception as exc:
             if disk:
                 fallback = dict(disk)
                 fallback["is_stale"] = True
                 fallback["stale_reason"] = str(exc)
-                _MEM_CACHE = (time.time(), fallback)
+                _MEM_CACHE = (time.time(), _disk_mtime(), fallback)
                 return _with_current_personal(fallback)
             raise
 
@@ -1167,7 +1032,6 @@ __all__ = [
     "known_leverage_for",
     "_parse_finra_html",
     "_parse_finra_excel",
-    "_parse_korea_margin_items",
     "_product_row",
     "_market_aggregate",
 ]

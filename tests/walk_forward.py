@@ -49,7 +49,7 @@ def walk_forward(
     }
     """
     from core.data_store import DataStore
-    from core.universe import get_tickers, get_stock_info
+    from core.universe import get_tickers, get_stock_info, is_non_tradable_symbol
     from tests.backtest_rs import run_backtest
 
     if total_end is None:
@@ -94,7 +94,7 @@ def walk_forward(
 
     # 一次性获取 stock_info（行业/市值，不随时间变化）
     print("获取股票基本面信息...")
-    stock_syms   = [s for s in tickers if s in full_data]
+    stock_syms   = [s for s in tickers if s in full_data and not is_non_tradable_symbol(s)]
     stock_info   = get_stock_info(stock_syms)
     print(f"  获取完成，{len(stock_info)} 只")
 

@@ -5,68 +5,6 @@ from typing import Optional
 from pydantic import BaseModel
 
 
-# ── 持仓总览 ───────────────────────────────────────────────
-
-class BalanceResponse(BaseModel):
-    net_liquidation: float
-    total_cash: float
-    unrealized_pnl: float
-    realized_pnl: float
-    buying_power: float
-
-
-class PositionItem(BaseModel):
-    symbol: str
-    qty: float
-    avg_cost: float
-    market_value: float
-    unrealized_pnl: float
-
-
-class OrderItem(BaseModel):
-    id: int
-    symbol: str
-    action: str
-    order_type: str
-    quantity: float
-    price: Optional[float]
-    filled_price: Optional[float]
-    status: str
-    order_id: Optional[int]
-    created_at: str
-
-
-class AccountSnapshot(BaseModel):
-    snapshot_at: str
-    net_liquidation: float
-    total_cash: float
-    unrealized_pnl: float
-    realized_pnl: float
-    buying_power: float
-
-
-class SignalItem(BaseModel):
-    symbol: str
-    rs_score: float
-    close: float
-    vol_ratio: float
-    market_cap_b: Optional[float]
-    industry: Optional[str]
-    sector: Optional[str]
-    insider_score: Optional[int]
-
-
-class SignalsResponse(BaseModel):
-    buy: list[SignalItem]
-    sell: list[dict]
-    spy_brake: bool
-
-
-class IBStatusResponse(BaseModel):
-    connected: bool
-    account: Optional[str]
-
-
 # ── 因子看板 ───────────────────────────────────────────────
 
 class FactorRow(BaseModel):
@@ -112,12 +50,8 @@ class BacktestRequest(BaseModel):
     daily: bool = False
     factors: Optional[list[str]] = None
     factor_params: Optional[dict] = None
-    pool_mode: str = 'strict'          # 'strict'=纯严格单路(历史可比) | 'ai'=复刻实盘双路+tier+池配额+行业豁免
-    # 5日动量策略专用参数
-    strategy: str = 'rs_momentum'      # 'rs_momentum' | 'momentum5d'
-    hard_stop: float = -0.08           # 硬止损（momentum5d）
-    pos_pct: float = 0.22              # 每仓比例（momentum5d）
-    ema_stop: int = 8                  # EMA 破位止损周期（0 = 禁用）
+    pool_mode: str = 'strict'          # 统一客观严格单路
+    strategy: str = 'rs_momentum'      # 'rs_momentum'
     # RS动量策略止损参数覆盖（None = 使用 config DB 值，不影响实盘）
     stop_loss_pct:              Optional[float] = None
     atr_stop_multiplier:        Optional[float] = None

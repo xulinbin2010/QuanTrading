@@ -12,13 +12,9 @@ import pandas as pd
 import numpy as np
 from strategies.rs_momentum import RSMomentum
 from strategies.factors.atr import compute_atr
-from core.universe import get_tickers, get_stock_info
+from core.universe import get_tickers, get_stock_info, is_non_tradable_symbol
 from core.data_store import DataStore
-from core.pool_policy import (
-    build_pool_policies, classify as _classify_pool,
-    sort_key as _pool_sort_key, load_ai_tracker_boost_map, PoolAllocator,
-    ai_theme_brake_series,
-)
+from core.pool_policy import build_pool_policies, classify as _classify_pool, sort_key as _pool_sort_key, PoolAllocator
 from core.market_regime import compute_mss_series
 from core.fmt import lj, rj
 import config
@@ -61,9 +57,9 @@ def _parse_args():
                         dest='max_cap_b', help=f'最大市值（十亿USD），默认 {config.MAX_CAP_B}B')
     parser.add_argument('--deny-industry', nargs='+', default=config.DENY_INDUSTRIES,
                         dest='deny_industries', help='拒绝行业关键词（模糊匹配）')
-    parser.add_argument('--pool-mode', default='strict', choices=['strict', 'ai'],
+    parser.add_argument('--pool-mode', default='strict', choices=['strict'],
                         dest='pool_mode',
-                        help='strict=纯严格单路(默认,历史可比) / ai=复刻实盘双路+tier+池配额+行业豁免')
+                        help='统一客观严格单路（已移除 AI 优先池双路模式）')
     parser.add_argument('--exit-mode', default='legacy', choices=['legacy', 'simple'],
                         dest='exit_mode',
                         help='legacy=多层止损(默认,与基准表一致) / simple=-15%%硬止损+EMA21两日破位(对齐实盘)')
@@ -77,7 +73,7 @@ def run_backtest(
     end: str = None,
     universe: str = 'sp500',
     daily: bool = False,
-    pool_mode: str = 'strict',          # 'strict'=纯严格单路(默认,历史可比) / 'ai'=复刻实盘双路+tier+池配额+行业豁免
+    pool_mode: str = 'strict',          # 统一客观严格单路（保留参数兼容旧调用，固定走 strict）
 
     min_cap_b: float = None,
     max_cap_b: float = None,
@@ -177,9 +173,7 @@ def run_backtest(
     dl_end   = bt_end.strftime('%Y-%m-%d')
 
     # ── 加载数据 ──────────────────────────────────────────
-    # pool_mode='ai' 需 SMH 算 AI 主题熔断（SMH/SPY 相对强度）
-    _extra_syms = ['SMH'] if pool_mode == 'ai' else []
-    all_syms = list(set(tickers + ['SPY', '^VIX'] + _extra_syms))
+    all_syms = list(set(tickers + ['SPY', '^VIX']))
     if preloaded_data is not None:
         # 调用方（walk-forward 验证）已预加载：直接使用，跳过磁盘 IO 和增量检查
         all_data = {sym: preloaded_data[sym] for sym in all_syms if sym in preloaded_data}
@@ -201,28 +195,15 @@ def run_backtest(
     dates = all_dates
 
     # ── 准备股票数据 + 信号 ───────────────────────────────
-    # SMH 仅用于 AI 主题熔断计算，不作为可买标的
-    stock_data = {sym: df for sym, df in all_data.items() if sym not in ('SPY', 'SMH')}
-
-    # PoolPolicy（仅 pool_mode='ai' 且非 factors 时启用，复刻实盘双路+tier+池配额+行业豁免）
-    use_pool      = (pool_mode == 'ai' and not factors)
-    policies      = build_pool_policies() if use_pool else None
-    ai_set        = (next((p.members for p in policies if p.name == 'ai_priority'), set()) or set()) if use_pool else set()
-    ai_boost_map  = load_ai_tracker_boost_map() if use_pool else {}
-    pool_strats: dict = {}
-    signals_strict: dict = {}   # use_pool: AI 成员的严格信号(熔断日用,逐日切换)
-    # AI 主题熔断逐日序列（SMH/SPY 相对强度跌破 MA50）；开关关闭时全 False
-    if use_pool and getattr(config, 'AI_THEME_BRAKE_ENABLED', False):
-        _smh_df = all_data.get('SMH')
-        _smh_close = _smh_df['close'] if _smh_df is not None else None
-        ai_brake_series = ai_theme_brake_series(_smh_close, spy_close)
-    else:
-        ai_brake_series = pd.Series(False, index=spy_close.index)
+    # ^VIX 等不可交易参考指数仅用于市场环境计算，不作为可买标的
+    stock_data = {
+        sym: df for sym, df in all_data.items()
+        if sym != 'SPY' and not is_non_tradable_symbol(sym)
+    }
+    pool_mode = 'strict'
     signals: dict = {}
 
-    # 逐股计算信号
-    # pool_mode='ai' 时按 PoolPolicy 双路扫描（与 auto_trader 实盘对齐）；
-    # 默认 'strict' 为纯 SP500 严格单路（无 AI 特殊待遇，保留历史可比性）。
+    # 逐股计算信号（全池统一严格单路，无 AI 优先池特权）
     if factors:
         from strategies.dynamic_factor import DynamicFactorStrategy
         strategy = DynamicFactorStrategy(factors, factor_params)
@@ -241,33 +222,13 @@ def run_backtest(
             rs_weights=str(_rs_p.get('weights', '') or ''),
             vol_shrink_ratio=VOL_SHRINK_RATIO,
         )
-        if use_pool:
-            # 每池一套扫描参数（ai 宽松 prox=15%+vol=0 / base 严格），逐股按池分流。
-            # AI 成员额外预计算严格信号(signals_strict),供主题熔断日逐日切换。
-            for p in policies:
-                kw = dict(_common, breakout_proximity_pct=breakout_proximity_pct)
-                kw.update(p.signal_params)
-                st = RSMomentum(**kw)
-                st.set_spy(spy_close)
-                pool_strats[p.name] = st
-            _strict_strat = RSMomentum(**_common, breakout_proximity_pct=breakout_proximity_pct)
-            _strict_strat.set_spy(spy_close)
-            for sym, df in stock_data.items():
-                try:
-                    pol = _classify_pool(sym, policies)
-                    signals[sym] = pool_strats[pol.name].generate_signals(df)
-                    if pol.name == 'ai_priority':
-                        signals_strict[sym] = _strict_strat.generate_signals(df)
-                except Exception:
-                    pass
-        else:
-            strategy = RSMomentum(**_common, breakout_proximity_pct=breakout_proximity_pct)
-            strategy.set_spy(spy_close)
-            for sym, df in stock_data.items():
-                try:
-                    signals[sym] = strategy.generate_signals(df)
-                except Exception:
-                    pass
+        strategy = RSMomentum(**_common, breakout_proximity_pct=breakout_proximity_pct)
+        strategy.set_spy(spy_close)
+        for sym, df in stock_data.items():
+            try:
+                signals[sym] = strategy.generate_signals(df)
+            except Exception:
+                pass
 
     # 预计算 ATR14（用于自适应止损）
     atr_series: dict[str, pd.Series] = {}
@@ -370,8 +331,7 @@ def run_backtest(
     spy_brake_days = 0
     vix_brake_days = 0
     breadth_cap_days = 0
-    ai_brake_days = 0      # AI 主题熔断触发天数（pool_mode='ai'）
-    # 行业集中度跟踪：峰值同行业并持数 + 每日「最大行业占比」累加（用于 strict vs ai 对比）
+    # 行业集中度跟踪：峰值同行业并持数 + 每日「最大行业占比」累加
     max_sector_hold = 0
     top_sector_pct_sum = 0.0
     conc_days = 0
@@ -556,91 +516,32 @@ def run_backtest(
         # 市场宽度进一步限制仓位上限
         effective_max_pos = min(eff_max_pos, BREADTH_MAX_POS) if breadth_weak else eff_max_pos
 
-        # 买入信号
+        # 买入信号（纯严格单路，rs 排序 + 行业上限对所有票生效）
         free_slots = effective_max_pos - len(positions) + len(pending_sells)
         if free_slots > 0 and not spy_brake and not vix_brake:
-            if use_pool:
-                # ── pool_mode='ai'：复刻实盘 sort_key 元组排序 + PoolAllocator ──
-                # AI 主题熔断：当日触发则 AI 成员改用严格信号 + 取消行业豁免（policies_today）
-                brake_today = bool(ai_brake_series.get(date, False))
-                if brake_today:
-                    ai_brake_days += 1
-                policies_today = build_pool_policies(ai_set, ai_theme_brake=brake_today)
-                cands = []
-                for sym, sig_df in signals.items():
-                    if sym in positions or sym in pending_sells:
-                        continue
-                    pol = _classify_pool(sym, policies_today)
-                    # 熔断日 AI 成员走严格信号
-                    src = (signals_strict.get(sym, sig_df)
-                           if (brake_today and pol.name == 'ai_priority') else sig_df)
-                    if date not in src.index:
-                        continue
-                    row = src.loc[date]
-                    if row['signal'] != 1 or not _is_allowed(sym):
-                        continue
-                    vma = row['vol_ma20']
-                    vr  = (row['volume'] / vma) if (vma and vma > 0) else 0.0
-                    cands.append({
-                        'symbol': sym, 'rs_score': row['rs_score'],
-                        'vol_ratio': vr,
-                        'drawdown_from_high': row.get('drawdown_from_high', -0.15),
-                        'sector': _sector_map.get(sym, 'Unknown'),
-                        'pool': pol.name, 'rank_tier': pol.rank_tier,
-                        'ai_tracker_boost': ai_boost_map.get(sym, 0.0),
-                        # 回测无逐日内幕数据，insider_score 缺省 0（实盘有，属已知差异）
-                    })
-                cands.sort(key=_pool_sort_key)
-                # 行业计数按实盘口径：所有在手持仓都计入（含 AI）；非 AI 另计池配额
-                sector_counts: dict[str, int] = {}
-                non_ai_held = 0
-                for s in positions:
-                    if s in pending_sells:
-                        continue
+            new_buys = []
+            for sym, sig_df in signals.items():
+                if sym in positions or sym in pending_sells or date not in sig_df.index:
+                    continue
+                row = sig_df.loc[date]
+                if row['signal'] == 1 and _is_allowed(sym):
+                    new_buys.append((sym, row['rs_score']))
+            new_buys.sort(key=lambda x: x[1], reverse=True)
+            pending_sector_counts: dict[str, int] = {}
+            for s in positions:
+                if s not in pending_sells:
                     sec = _sector_map.get(s, 'Unknown')
-                    sector_counts[sec] = sector_counts.get(sec, 0) + 1
-                    if s.upper() not in ai_set:
-                        non_ai_held += 1
-                alloc = PoolAllocator(
-                    policies_today, global_slots=free_slots, global_cap=free_slots,
-                    real_held_count=0, sector_cap=MAX_PER_SECTOR,
-                    sector_counts=sector_counts,
-                    pool_counts={'sp500_base': non_ai_held},
-                )
-                filtered_buys = []
-                for sig in cands:
-                    if alloc.should_stop():
-                        break
-                    if alloc.structural_skip(sig):
-                        continue
-                    filtered_buys.append((sig['symbol'], sig['rs_score']))
-                    alloc.commit(sig)
-                pending_buys = filtered_buys
-            else:
-                # ── 默认 strict：纯严格单路，rs 排序 + 行业上限对所有票生效 ──
-                new_buys = []
-                for sym, sig_df in signals.items():
-                    if sym in positions or sym in pending_sells or date not in sig_df.index:
-                        continue
-                    row = sig_df.loc[date]
-                    if row['signal'] == 1 and _is_allowed(sym):
-                        new_buys.append((sym, row['rs_score']))
-                new_buys.sort(key=lambda x: x[1], reverse=True)
-                pending_sector_counts: dict[str, int] = {}
-                for s in positions:
-                    if s not in pending_sells:
-                        sec = _sector_map.get(s, 'Unknown')
-                        pending_sector_counts[sec] = pending_sector_counts.get(sec, 0) + 1
-                filtered_buys = []
-                for sym, rs in new_buys:
-                    if len(filtered_buys) >= free_slots:
-                        break
-                    sec = _sector_map.get(sym, 'Unknown')
-                    if pending_sector_counts.get(sec, 0) >= MAX_PER_SECTOR:
-                        continue
-                    filtered_buys.append((sym, rs))
                     pending_sector_counts[sec] = pending_sector_counts.get(sec, 0) + 1
-                pending_buys = filtered_buys
+            filtered_buys = []
+            for sym, rs in new_buys:
+                if len(filtered_buys) >= free_slots:
+                    break
+                sec = _sector_map.get(sym, 'Unknown')
+                if pending_sector_counts.get(sec, 0) >= MAX_PER_SECTOR:
+                    continue
+                filtered_buys.append((sym, rs))
+                pending_sector_counts[sec] = pending_sector_counts.get(sec, 0) + 1
+            pending_buys = filtered_buys
 
         # 当日净值
         port_value = cash
@@ -745,7 +646,6 @@ def run_backtest(
         'breadth_cap_days': breadth_cap_days,
         'universe':         universe,
         'pool_mode':        pool_mode,
-        'ai_brake_days':    ai_brake_days,
         'max_sector_hold':  max_sector_hold,
         'avg_top_sector_pct': round(top_sector_pct_sum / conc_days, 4) if conc_days else 0.0,
         'bt_start':         str(dates[bt_start_idx].date()),
@@ -782,10 +682,8 @@ def print_report(result: dict, daily: bool = False):
     hard_stops   = [t for t in trades if t.get('exit_reason') == '硬止损']            # simple 模式 -15%
     ema_breaks   = [t for t in trades if t.get('exit_reason') == '跌破EMA21两日']      # simple 模式 EMA21
 
-    _pm = s.get('pool_mode', 'strict')
-    _pm_label = {'strict': '纯严格单路', 'ai': 'AI双路+tier+池配额'}.get(_pm, _pm)
     print(f"\n{'='*60}")
-    print(f"  RS 动量策略回测报告  [{s['universe'].upper()}]  池模式：{_pm_label}")
+    print(f"  RS 动量策略回测报告  [{s['universe'].upper()}]  客观严格单路")
     print(f"  {s['bt_start']} → {s['bt_end']}（{s['days']} 天）")
     print(f"  执行方式：T 日信号 → T+1 开盘价成交（OPG 模式）")
     print(f"{'='*60}")
@@ -800,9 +698,6 @@ def print_report(result: dict, daily: bool = False):
     print(f"  Sharpe          {s['sharpe']:>14.2f}")
     if 'max_sector_hold' in s:
         print(f"  峰值同行业并持  {s['max_sector_hold']:>11} 只  (日均最大行业占比 {s.get('avg_top_sector_pct',0):.0%})")
-    if s.get('ai_brake_days', 0) > 0:
-        ai_pct = s['ai_brake_days'] / max(s['days'], 1) * 100
-        print(f"  AI主题熔断天数  {s['ai_brake_days']:>11} 天  ({ai_pct:.0f}% 回测期，AI池降级)")
     brake_pct = s['spy_brake_days'] / max(s['days'], 1) * 100
     print(f"  SPY熔断天数     {s['spy_brake_days']:>11} 天  ({brake_pct:.0f}% 回测期)")
     if s.get('vix_brake_days', 0) > 0:

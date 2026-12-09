@@ -26,7 +26,7 @@ ORDER_BACKUP_DIR = ROOT / 'data' / 'order_cleanup_backups'
 ORDER_RETENTION_DAYS = 30
 
 # 活跃日志：TimedRotatingFileHandler 正在写入的基文件，永不删除
-PROTECTED = {'trading.log'}
+PROTECTED = {'trading.log', 'server.log'}
 
 
 def clean_logs(days: int = 3, dry_run: bool = False) -> dict:
@@ -74,7 +74,7 @@ def clean_logs(days: int = 3, dry_run: bool = False) -> dict:
 
 
 def _clean_task_runs(days: int, dry_run: bool) -> int:
-    """删除调度器「最近执行记录」(task_runs 表) 中超过 N 天的历史，保护 running 在途任务。
+    """删除调度器「最近执行记录」(task_runs 表) 中超过 N 个自然日的历史，以及已下线任务的孤儿记录（保护 running）。
     DB 不可用（如无依赖环境）时静默跳过，不影响日志文件清理。"""
     try:
         from core.database import Database
@@ -83,10 +83,12 @@ def _clean_task_runs(days: int, dry_run: bool) -> int:
         return 0
     db = Database()
     db.connect()
-    n = db.delete_old_task_runs(days=days, dry_run=dry_run)
-    print(f'[clean_logs] 执行记录(task_runs)：{"将删除" if dry_run else "已删除"} '
-          f'{n} 条（{days} 天前，保护 running）')
-    return n
+    verb = '将删除' if dry_run else '已删除'
+    n_old = db.delete_old_task_runs(days=days, dry_run=dry_run)
+    print(f'[clean_logs] 过期执行记录(task_runs)：{verb} {n_old} 条（仅保留最近 {days} 天，保护 running）')
+    n_orphan = db.delete_orphan_task_runs(dry_run=dry_run)
+    print(f'[clean_logs] 已下线任务孤儿记录(task_runs)：{verb} {n_orphan} 条（保护 running）')
+    return n_old + n_orphan
 
 
 def _clean_orders(days: int = ORDER_RETENTION_DAYS, dry_run: bool = False) -> int:

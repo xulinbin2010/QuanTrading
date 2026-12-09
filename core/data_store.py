@@ -24,17 +24,34 @@ CLI（独立运行，下载 / 更新数据）：
 """
 
 import logging
+import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
+import numpy as np
 import pandas as pd
 import yfinance as yf
+
+from core.market_calendar import (
+    count_us_trading_days_between,
+    get_us_market_status,
+    last_closed_us_trading_day,
+)
 
 warnings.filterwarnings('ignore')
 
 _logger = logging.getLogger(__name__)
+# key: str(parquet_path) -> (st_mtime_ns, latest_date)
+_PARQUET_LAST_DATE_MTIME_CACHE: dict[str, tuple[int, date | None]] = {}
+
+# 关键宏观指数与行业 ETF（供定时补数与健康检查复用，不含杠杆 ETF）
+KEY_ETF_SYMBOLS: tuple[str, ...] = (
+    'SPY', 'QQQ', 'IWM', '^VIX',
+    'XLB', 'XLC', 'XLE', 'XLF', 'XLI', 'XLK', 'XLP', 'XLRE', 'XLU', 'XLV', 'XLY',
+)
 
 
 class DataStore:
@@ -57,26 +74,38 @@ class DataStore:
         self._no_data_syms: set[str] = set()
         # update()→_date_range() 期间缓存各 symbol 的最新日期，_load() 复用避免重复读文件
         self._last_date_cache: dict[str, 'date | None'] = {}
-        # 可选：IBKRDataStore 实例，用于 yfinance 复权跳变时的数据修复
+        # 可选：IBKRDataStore 实例，用于复权历史重建的备选源
         self._ibkr_store = ibkr_store
 
     def _split_in_range(self, sym: str, d1, d2) -> bool:
-        """[d1, d2]（含端点，按日期）内是否真有拆股事件。
-
-        衔接处涨跌幅 >20% 既可能是拆股复权（需全量重下），也可能是财报单日暴涨
-        （MRVL/AEHR 这类高波动 AI 半导体票常见）。用 yfinance 拆股事件区分二者，
-        避免把真实暴涨误判成复权、白白触发 8 年全量重下。
-        网络失败时返回 True（保守：宁可多重下一次，也不漏真拆股导致脏数据）。"""
+        """只在来源确认拆股或合股后，允许重新下载并验证整段历史。"""
         lo, hi = sorted([pd.Timestamp(d1).date(), pd.Timestamp(d2).date()])
         try:
             splits = yf.Ticker(sym).splits
         except Exception:
-            return True
+            return False
         if splits is None or len(splits) == 0:
             return False
         for ts, ratio in splits.items():
             if lo <= ts.date() <= hi and ratio and ratio != 1.0:
                 return True
+        return False
+
+    def _dividend_in_range(self, sym: str, d1, d2) -> bool:
+        """检查区间内是否有除息分红记录（分红调整会导致全历史前复权价微幅下调）。"""
+        lo, hi = sorted([pd.Timestamp(d1).date(), pd.Timestamp(d2).date()])
+        try:
+            divs = yf.Ticker(sym).dividends
+        except Exception:
+            return False
+        if not isinstance(divs, pd.Series) or len(divs) == 0:
+            return False
+        for ts, val in divs.items():
+            try:
+                if lo <= pd.Timestamp(ts).date() <= hi and float(val) > 0:
+                    return True
+            except Exception:
+                continue
         return False
 
     # ── 主入口 ────────────────────────────────────────────────
@@ -100,50 +129,154 @@ class DataStore:
         MRVL 5/29 volume 13.75M→33.95M 的校正)。N=0 时为现有 incremental 行为。
 
         allow_stale: True 时跳过"疑似退市/停牌"过滤，只要本地有数据就返回(末日可能偏旧)。
-        用于研究/对比视图(如收益对比)——这类场景该像回测一样展示已有历史，不应套用
-        选股/实盘的退市过滤。典型：小众杠杆 ETF(如 MUU) yfinance 最近几天有数据缺口、
-        但本地有完整历史，不该被误判退市而整只隐藏。
+        用于研究/对比视图(如股票对比)——这类场景该像回测一样展示已有历史，不应套用
+        选股/实盘的退市过滤。
         """
-        end = self._cap_end(end)
+        end = self._cap_end_for_instance(end)
         if auto_update:
             self.update(symbols, start, end, force_refresh_recent_days=force_refresh_recent_days)
         return self._load(symbols, start, end, min_rows, allow_stale=allow_stale)
 
-    def update(self, symbols: list[str], start: str, end: str = None,
-               force_refresh_recent_days: int = 0) -> bool:
+    def update(
+        self,
+        symbols: list[str],
+        start: str,
+        end: str = None,
+        force_refresh_recent_days: int = 0,
+        batch_size: int = 100,
+        progress_cb=None,
+        cancel_event=None,
+        check_gaps: bool = False,
+        backfill_history: bool = True,
+        reference_symbol: str = 'SPY',
+    ) -> bool:
         """
         增量下载：只补充本地没有的日期。
         force_refresh_recent_days > 0 时,强制从 last_trading - N×2 日(留余量给周末)起重拉,
         合并时由 dedup(keep='last') 自动用 fresh 数据覆盖旧值。
+        check_gaps=True 时，会先确保基准交易日历（默认 SPY）最新，并额外检测并补齐
+        各标的近一年内序列中间丢失的交易日空洞。
+        backfill_history=False 时，对已有本地历史的标的不因 earliest > start 而反复全量重拉
+        （避免 2022 后上市的新股每次定时更新都被全量下载）。
+        支持 batch_size 分批下载、progress_cb 实时进度回调与 cancel_event 取消。
         返回 True 表示有新数据被写入。
         """
-        end = self._cap_end(end)
+        end = self._cap_end_for_instance(end)
         self._no_data_syms = set()   # 每次 update 重置
 
+        reference_dates: set[date] | None = None
+        ref_attempted = False
+        if check_gaps:
+            # 先确保基准自身是最新，再用基准的真实交易日历检查个股中间空洞
+            ref_dl = self._dl_from(
+                reference_symbol, start, end,
+                force_refresh_recent_days=force_refresh_recent_days,
+                backfill_history=backfill_history,
+            )
+            if ref_dl is not None:
+                self._download_and_save(
+                    [reference_symbol], ref_dl, end,
+                    force_refresh_recent_days=force_refresh_recent_days,
+                )
+                ref_attempted = True
+            ref_path = self.stocks_dir / f'{reference_symbol}.parquet'
+            if ref_path.exists():
+                try:
+                    ref_idx = pd.read_parquet(ref_path, columns=['close']).index
+                    if not ref_idx.empty:
+                        reference_dates = set(ref_idx.date)
+                except Exception:
+                    reference_dates = None
+
         groups: dict[str, list[str]] = {}
+        gap_detected = 0
         for sym in symbols:
-            dl_from = self._dl_from(sym, start, end, force_refresh_recent_days)
+            if ref_attempted and sym == reference_symbol:
+                continue
+            dl_from = self._dl_from(
+                sym, start, end, force_refresh_recent_days,
+                reference_dates=reference_dates if sym != reference_symbol else None,
+                check_gaps=check_gaps and sym != reference_symbol,
+                backfill_history=backfill_history,
+            )
             if dl_from is not None:
+                if check_gaps and reference_dates and sym != reference_symbol:
+                    gap_from = self._find_internal_gap_start(sym, reference_dates)
+                    if gap_from is not None and dl_from <= gap_from:
+                        gap_detected += 1
                 groups.setdefault(dl_from, []).append(sym)
 
         if not groups:
             _logger.info('[DataStore] 数据已是最新，无需下载')
+            if progress_cb:
+                progress_cb({
+                    'phase': 'done',
+                    'total_symbols': 0,
+                    'completed_symbols': 0,
+                    'written_symbols': 0,
+                    'failed_symbols': 0,
+                    'current_batch': 0,
+                    'total_batches': 0,
+                    'cancelled': False,
+                })
             return False
 
-        total = sum(len(v) for v in groups.values())
-        _logger.info(f'[DataStore] 需更新 {total} 只，分 {len(groups)} 批下载...')
+        # 将各起始日分组进一步按 batch_size 切块，以便可控进度反馈与随时取消
+        chunk_size = max(1, int(batch_size or 100))
+        batches: list[tuple[str, list[str]]] = []
+        for dl_from, syms in sorted(groups.items()):
+            for i in range(0, len(syms), chunk_size):
+                batches.append((dl_from, syms[i:i + chunk_size]))
+
+        total = sum(len(b[1]) for b in batches)
+        total_batches = len(batches)
+        gap_note = f'（含中间缺口 {gap_detected} 只）' if gap_detected else ''
+        _logger.info(f'[DataStore] 需更新 {total} 只{gap_note}，分 {total_batches} 批下载...')
         written     = 0
+        completed   = 0
         all_got     : set[str] = set()   # yfinance 有返回数据（含重复）的 symbol
         all_no_data : set[str] = set()   # yfinance 完全无数据的 symbol
-        for dl_from, syms in sorted(groups.items()):
-            saved, got, no_data = self._download_and_save(syms, dl_from, end)
+        cancelled = False
+
+        for idx, (dl_from, syms) in enumerate(batches, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            saved, got, no_data = self._download_and_save(
+                syms, dl_from, end,
+                force_refresh_recent_days=force_refresh_recent_days,
+            )
             written     += saved
+            completed   += len(syms)
             all_got     |= got
             all_no_data |= no_data
+            if progress_cb:
+                progress_cb({
+                    'phase': 'downloading',
+                    'total_symbols': total,
+                    'completed_symbols': completed,
+                    'written_symbols': written,
+                    'failed_symbols': len(all_no_data),
+                    'current_batch': idx,
+                    'total_batches': total_batches,
+                    'cancelled': False,
+                })
+
         # 仅在本次运行内存中标记疑似退市（不写文件、不删 parquet）
         # 条件：其他 symbol 有数据，说明不是网络问题，该 symbol 才被视为疑似退市
         if all_got and all_no_data:
             self._no_data_syms = all_no_data
+        if progress_cb:
+            progress_cb({
+                'phase': 'cancelled' if cancelled else 'done',
+                'total_symbols': total,
+                'completed_symbols': completed,
+                'written_symbols': written,
+                'failed_symbols': len(all_no_data),
+                'current_batch': total_batches if not cancelled else idx - 1,
+                'total_batches': total_batches,
+                'cancelled': cancelled,
+            })
         return written > 0
 
     def load_multi(
@@ -176,18 +309,61 @@ class DataStore:
 
     # ── 内部：增量判断 ────────────────────────────────────────
 
-    def _dl_from(self, symbol: str, requested_start: str, end: str,
-                 force_refresh_recent_days: int = 0) -> str | None:
+    def _find_internal_gap_start(
+        self,
+        symbol: str,
+        reference_dates: set[date],
+        lookback_days: int = 365,
+    ) -> str | None:
+        """对照基准交易日历，检查该标的近 lookback_days 内是否存在中间缺失交易日。
+
+        若存在缺口，返回 (最早缺失日 - 7天) 以便附带重叠日安全合并；无缺口返回 None。
+        """
+        if not reference_dates:
+            return None
+        path = self.stocks_dir / f'{symbol}.parquet'
+        if not path.exists():
+            return None
+        try:
+            idx = pd.read_parquet(path, columns=['close']).index
+        except Exception:
+            return None
+        if len(idx) < 2:
+            return None
+
+        local_dates = set(idx.date)
+        local_earliest = idx.min().date()
+        local_latest = idx.max().date()
+        ref_max = max(reference_dates)
+        win_start = max(local_earliest, ref_max - timedelta(days=lookback_days))
+        expected = {d for d in reference_dates if win_start <= d <= local_latest}
+        missing = expected - local_dates
+        if not missing:
+            return None
+        first_missing = min(missing)
+        dl_start = max(local_earliest, first_missing - timedelta(days=7))
+        return dl_start.isoformat()
+
+    def _dl_from(
+        self,
+        symbol: str,
+        requested_start: str,
+        end: str,
+        force_refresh_recent_days: int = 0,
+        reference_dates: set[date] | None = None,
+        check_gaps: bool = False,
+        backfill_history: bool = True,
+    ) -> str | None:
         """
         计算该 symbol 的下载起始日期，返回 None 表示无需下载。
 
         规则（按优先级顺序）：
           1. 本地无文件                       → 从 requested_start 全量下载
-          2. 本地最早日期 > 请求起点          → 从 requested_start 补历史
+          2. backfill_history=True 且本地最早 > 请求起点 → 从 requested_start 补历史
           3. force_refresh_recent_days > 0    → 从 last_trading - N×2 日重拉
                                                 (覆盖 yfinance 校正过的最近 K 线)
-          4. 已经足够新且无历史缺口           → None（跳过）
-          5. 本地最新日期 < end               → 从 latest+1 增量补充
+          4. 检查尾部缺失（latest < end）与内部空洞（check_gaps=True），取更早的起点
+          5. 都完整                           → None（跳过）
         """
         last_trading = self._last_trading_day()
         end_date     = date.fromisoformat(end)
@@ -199,25 +375,38 @@ class DataStore:
             return requested_start                               # 完全没有数据
 
         # 先检查历史是否完整（不受 latest 是否最新影响）
-        if earliest is not None and earliest > start_date:
+        if backfill_history and earliest is not None and earliest > start_date:
             return requested_start                               # 历史不够，向前补
+
+        candidates: list[str] = []
 
         # 强制刷新最近 N 个交易日(×2 日历日留余量给周末/节假日)
         if force_refresh_recent_days > 0:
             refresh_from = last_trading - timedelta(days=force_refresh_recent_days * 2)
-            return refresh_from.strftime('%Y-%m-%d') if refresh_from <= end_date else None
+            refresh_from = min(refresh_from, latest - timedelta(days=7))
+            if refresh_from <= end_date:
+                candidates.append(refresh_from.strftime('%Y-%m-%d'))
 
-        # 历史完整再判断是否最新
-        if latest >= min(end_date, last_trading):
-            return None                                          # 数据已最新，无需下载
+        # 尾部落后检查
+        target_end = min(end_date, last_trading)
+        if latest < target_end:
+            candidates.append((latest - timedelta(days=7)).isoformat())
 
-        next_day = (latest + timedelta(days=1)).strftime('%Y-%m-%d')
-        return next_day if next_day <= end else None             # 增量补充
+        # 内部交易日空洞检查（例如停服/偶发漏拉导致中间缺了几天但最新日已有）
+        if check_gaps and reference_dates:
+            gap_from = self._find_internal_gap_start(symbol, reference_dates)
+            if gap_from is not None and date.fromisoformat(gap_from) <= end_date:
+                candidates.append(gap_from)
+
+        if not candidates:
+            return None
+        return min(candidates)
 
     # ── 内部：下载 & 存储 ─────────────────────────────────────
 
     def _download_and_save(
-        self, symbols: list[str], start: str, end: str
+        self, symbols: list[str], start: str, end: str,
+        force_refresh_recent_days: int = 0,
     ) -> tuple[int, set[str], set[str]]:
         """批量下载并 append-save 到个股 parquet 文件。
         返回 (written, got_data_syms, no_data_syms)：
@@ -242,109 +431,38 @@ class DataStore:
         saved    = 0
         got_syms : set[str] = set()
         bad_syms : set[str] = set()
-        suspect_syms: set[str] = set()   # 批量数据中涨跌幅异常，需单只重试
-        for sym in symbols:
-            df = self._extract(raw, sym, len(symbols))
-            if df is None or df.empty:
+        end_ts = pd.Timestamp(end)
+        frames = {sym: self._extract(raw, sym, len(symbols)) for sym in symbols}
+        fingerprints = {
+            sym: pd.util.hash_pandas_object(frame.astype(float))
+            for sym, frame in frames.items() if frame is not None and len(frame) >= 3
+        }
+        if len(fingerprints) > 1:
+            hashes = pd.concat(fingerprints)
+            repeated = hashes[hashes.duplicated(keep=False)].groupby(level=0).size()
+            collisions = set(repeated[repeated >= 3].index)
+            if collisions:
+                _logger.warning('[DataStore] 批量结果包含重复标的行情，改用逐股请求：%s', sorted(collisions))
+                bad_syms.update(collisions)
+
+        for sym, df in frames.items():
+            if df is None or sym in bad_syms:
                 bad_syms.add(sym)
                 continue
             got_syms.add(sym)
-            path = self.stocks_dir / f'{sym}.parquet'
-            if path.exists():
-                old      = pd.read_parquet(path)
-                new_rows = df[~df.index.isin(old.index)]
-                if new_rows.empty:
-                    continue                          # 无新数据，跳过写入
-                # 校验衔接处涨跌幅：区分回补（新数据比现有更旧）和追加（新数据比现有更新）
-                if not old.empty and 'close' in old.columns and 'close' in new_rows.columns:
-                    is_backfill = new_rows.index.max() < old.index[0]   # 历史回补
-                    is_append   = new_rows.index.min() > old.index[-1]  # 向前追加
-                    if is_append:
-                        # 追加：检查 new_rows 首行 vs old 末行的衔接
-                        ref_old = old['close'].iloc[-1]
-                        ref_new = new_rows['close'].iloc[0]
-                        if ref_old > 0 and abs(ref_new / ref_old - 1) > 0.20:
-                            # 跳变>20%：拆股复权才需全量重下，财报单日暴涨按真实波动正常追加
-                            if self._split_in_range(sym, old.index[-1], new_rows.index[0]):
-                                _logger.warning(
-                                    f'[DataStore] {sym} 复权跳变（追加）'
-                                    f'({ref_old:.2f}→{ref_new:.2f})，确认有拆股，触发全量重下'
-                                )
-                                suspect_syms.add(sym)
-                                continue
-                            _logger.info(
-                                f'[DataStore] {sym} 衔接处大幅波动（追加）'
-                                f'({ref_old:.2f}→{ref_new:.2f})，无拆股事件，按真实涨跌正常追加'
-                            )
-                    elif is_backfill:
-                        # 回补：检查 new_rows 末行 vs old 首行的衔接
-                        ref_new = new_rows['close'].iloc[-1]
-                        ref_old = old['close'].iloc[0]
-                        if ref_old > 0 and abs(ref_new / ref_old - 1) > 0.20:
-                            if self._split_in_range(sym, new_rows.index[-1], old.index[0]):
-                                _logger.warning(
-                                    f'[DataStore] {sym} 复权跳变（回补）'
-                                    f'({ref_new:.2f}→{ref_old:.2f})，确认有拆股，触发全量重下'
-                                )
-                                suspect_syms.add(sym)
-                                continue
-                            _logger.info(
-                                f'[DataStore] {sym} 衔接处大幅波动（回补）'
-                                f'({ref_new:.2f}→{ref_old:.2f})，无拆股事件，按真实涨跌正常合并'
-                            )
-                    # 跨范围混合（既有回补又有追加）：直接合并，dedup 处理
-                df = pd.concat([old, df])
-                df = df[~df.index.duplicated(keep='last')].sort_index()
-            df.index.name = 'date'
-            df.to_parquet(path)
-            saved += 1
-
-        # 复权跳变的 symbol：优先从 IBKR 修复，不可用时 yfinance 全量重下
-        if suspect_syms:
-            _logger.warning(f'[DataStore] 复权跳变 {len(suspect_syms)} 只，开始修复：{sorted(suspect_syms)}')
-            full_start = (date.today() - timedelta(days=365 * 8)).strftime('%Y-%m-%d')
-            for sym in sorted(suspect_syms):
-                path = self.stocks_dir / f'{sym}.parquet'
-                repaired = False
-                # ── 优先：IBKR ────────────────────────────────
-                if self._ibkr_store is not None:
-                    df_ibkr = self._ibkr_store.fetch_df(sym)
-                    if df_ibkr is not None and not df_ibkr.empty:
-                        df_ibkr.index.name = 'date'
-                        df_ibkr.to_parquet(path)
-                        saved += 1
-                        got_syms.add(sym)
-                        _logger.info(
-                            f'[DataStore] {sym} 已从 IBKR 修复，'
-                            f'{len(df_ibkr)} 行，close={df_ibkr["close"].iloc[-1]:.2f}'
-                        )
-                        repaired = True
-                # ── 退路：yfinance 全量重下 ────────────────────
-                if not repaired:
-                    try:
-                        r = yf.download(sym, start=full_start, end=end_exclusive,
-                                        auto_adjust=True, progress=False)
-                        df2 = self._extract(r, sym, 1)
-                        if df2 is not None and not df2.empty:
-                            df2.index.name = 'date'
-                            df2.to_parquet(path)
-                            saved += 1
-                            _logger.info(
-                                f'[DataStore] {sym} yfinance 全量重下完成，'
-                                f'{len(df2)} 行，close={df2["close"].iloc[-1]:.2f}'
-                            )
-                        else:
-                            bad_syms.add(sym)
-                    except Exception as e:
-                        _logger.error(f'[DataStore] {sym} 全量重下失败：{e}')
-                        bad_syms.add(sym)
+            # 硬防线：绝不写入超过 end（已收盘交易日上限）的未收盘/未来 K 线
+            df = df[df.index <= end_ts]
+            if df.empty:
+                continue
+            saved += self._save_update(sym, df, force_refresh_recent_days > 0)
 
         # 批量下载中空数据的 symbol 并行重试（yfinance 批量偶发空列问题）
         if bad_syms:
             def _retry_one(sym: str):
                 try:
-                    r = yf.download(sym, start=start, end=end_exclusive,
-                                    auto_adjust=True, progress=False)
+                    # download() 的共享结果字典不支持外层并发调用。
+                    r = yf.Ticker(sym).history(start=start, end=end_exclusive,
+                                               auto_adjust=True, actions=False)
                     return sym, self._extract(r, sym, 1)
                 except Exception:
                     return sym, None
@@ -355,27 +473,142 @@ class DataStore:
                 for fut in as_completed(futs, timeout=90):
                     sym, df2 = fut.result()
                     if df2 is None or df2.empty:
-                        retry_bad.add(sym)
+                        if frames[sym] is None:
+                            retry_bad.add(sym)
                         continue
                     got_syms.add(sym)
-                    path = self.stocks_dir / f'{sym}.parquet'
-                    if path.exists():
-                        old      = pd.read_parquet(path)
-                        new_rows = df2[~df2.index.isin(old.index)]
-                        if not new_rows.empty:
-                            df2 = pd.concat([old, df2])
-                            df2 = df2[~df2.index.duplicated(keep='last')].sort_index()
-                        else:
-                            continue
-                    df2.index.name = 'date'
-                    df2.to_parquet(path)
-                    saved += 1
+                    df2 = df2[df2.index <= end_ts]
+                    if df2.empty:
+                        continue
+                    saved += self._save_update(sym, df2, force_refresh_recent_days > 0)
             bad_syms = retry_bad
 
         if bad_syms:
             _logger.warning(f'[DataStore] yfinance 无数据（疑似退市）：{sorted(bad_syms)}')
+        if saved == 0 and len(got_syms) > 0 and len(bad_syms) == 0:
+            _logger.warning(
+                '[DataStore] 本批写入 0/%d 只（截至 %s 可能尚未发布收盘价或本地无新增日期）',
+                len(symbols), end,
+            )
         _logger.info(f'[DataStore] 写入 {saved}/{len(symbols)} 只')
         return saved, got_syms, bad_syms
+
+    @staticmethod
+    def _invalid_rows(frame: pd.DataFrame) -> pd.Series:
+        prices = frame[['open', 'high', 'low', 'close']]
+        return (
+            ~np.isfinite(prices).all(axis=1) | (prices <= 0).any(axis=1)
+            | (prices['high'] + 0.011 < prices.max(axis=1))
+            | (prices['low'] - 0.011 > prices.min(axis=1))
+            | ~np.isfinite(frame['volume']) | (frame['volume'] < 0)
+        )
+
+    @staticmethod
+    def _extreme_moves(frame: pd.DataFrame, max_ratio: float = 3) -> pd.Series:
+        ratio = frame['close'] / frame['close'].shift()
+        adjacent = frame.index.to_series().diff() <= pd.Timedelta(days=7)
+        return adjacent & ((ratio > max_ratio) | (ratio < 1 / max_ratio))
+
+    @classmethod
+    def _valid_history(cls, frame: pd.DataFrame) -> bool:
+        return (not frame.empty and frame.index.is_unique and frame.index.is_monotonic_increasing
+                and not cls._invalid_rows(frame).any() and not cls._extreme_moves(frame).any())
+
+    @staticmethod
+    def _write_history(path: Path, frame: pd.DataFrame, previous) -> bool:
+        frame.index.name = 'date'
+        with NamedTemporaryFile(dir=path.parent, suffix='.parquet', delete=False) as temp:
+            staged = Path(temp.name)
+        try:
+            frame.to_parquet(staged)
+            current = path.stat() if path.exists() else None
+            if (current is None) != (previous is None) or (
+                current is not None and (current.st_ino, current.st_size, current.st_mtime_ns)
+                != (previous.st_ino, previous.st_size, previous.st_mtime_ns)
+            ):
+                _logger.warning('[DataStore] %s 已被其他任务更新，保留现有文件', path.stem)
+                return False
+            os.replace(staged, path)
+            return True
+        finally:
+            staged.unlink(missing_ok=True)
+
+    @classmethod
+    def _covers_update(cls, rebuilt: pd.DataFrame | None, old: pd.DataFrame, fresh: pd.DataFrame) -> bool:
+        return (
+            rebuilt is not None and cls._valid_history(rebuilt)
+            and old.index.union(fresh.index).difference(rebuilt.index).empty
+            and ((rebuilt.loc[fresh.index, 'close'] / fresh['close'] - 1).abs() <= 0.005).all()
+        )
+
+    def _save_update(self, symbol: str, fresh: pd.DataFrame, refresh: bool) -> bool:
+        path = self.stocks_dir / f'{symbol}.parquet'
+        previous = path.stat() if path.exists() else None
+        if not self._valid_history(fresh):
+            _logger.warning('[DataStore] %s 上游 K 线不合法或价格量级跳变，保留现有文件', symbol)
+            return False
+        old = pd.read_parquet(path) if previous is not None else pd.DataFrame()
+        if old.empty:
+            return self._write_history(path, fresh, previous)
+
+        added = fresh.index.difference(old.index)
+        if added.empty and not refresh:
+            return False
+        overlap = old.index.intersection(fresh.index)
+        prices_match = False
+        if len(overlap) > 0:
+            rel_diff = (fresh.loc[overlap, 'close'] / old.loc[overlap, 'close'] - 1).abs()
+            abs_diff = (fresh.loc[overlap, 'close'] - old.loc[overlap, 'close']).abs()
+            prices_match = bool(((rel_diff <= 0.005) | (abs_diff <= 0.02)).all())
+        if not prices_match:
+            first = min(old.index[0], fresh.index[0])
+            last = max(old.index[-1], fresh.index[-1])
+            # 停服多日或跨除息/拆股窗口时，放宽事件检查起点至重叠起点前 30 天，避免漏判复权基准变化
+            event_check_start = max(first, min(old.index[-1], fresh.index[0]) - pd.Timedelta(days=30))
+            if self._split_in_range(symbol, event_check_start, last) or self._dividend_in_range(symbol, event_check_start, last):
+                try:
+                    if self._ibkr_store is not None:
+                        rebuilt = self._ibkr_store.fetch_df(symbol)
+                        if self._covers_update(rebuilt, old, fresh):
+                            return self._write_history(path, rebuilt, previous)
+                    raw = yf.Ticker(symbol).history(
+                        start=first.date().isoformat(), end=(last + pd.Timedelta(days=1)).date().isoformat(),
+                        auto_adjust=True, actions=False,
+                    )
+                    rebuilt = self._extract(raw, symbol, 1)
+                    if rebuilt is not None:
+                        rebuilt = rebuilt[rebuilt.index <= last]
+                    if self._covers_update(rebuilt, old, fresh):
+                        return self._write_history(path, rebuilt, previous)
+                except Exception as exc:
+                    _logger.warning('[DataStore] %s 拆股/除息历史复核失败：%s', symbol, exc)
+            _logger.warning('[DataStore] %s 新旧价格基准不一致或缺少重叠，保留现有文件', symbol)
+            return False
+
+        merged = pd.concat([old, fresh if refresh else fresh.loc[added]])
+        merged = merged[~merged.index.duplicated(keep='last')].sort_index()
+        jumps = self._extreme_moves(merged, max_ratio=1.35)
+        jumps &= ~self._extreme_moves(old, max_ratio=1.35).reindex(merged.index, fill_value=False)
+        if jumps.any():
+            positions = np.flatnonzero(jumps)
+            anchors = merged.index[positions].union(merged.index[positions - 1])
+            try:
+                raw = yf.Ticker(symbol).history(
+                    start=anchors[0].date().isoformat(),
+                    end=(anchors[-1] + pd.Timedelta(days=1)).date().isoformat(),
+                    auto_adjust=True, actions=False,
+                )
+                verified = self._extract(raw, symbol, 1)
+                if (verified is not None and anchors.difference(verified.index).empty
+                        and not self._invalid_rows(verified.loc[anchors]).any()
+                        and ((verified.loc[anchors, 'close'] / merged.loc[anchors, 'close'] - 1)
+                             .abs() <= 0.005).all()):
+                    return self._write_history(path, merged, previous)
+            except Exception as exc:
+                _logger.warning('[DataStore] %s 大幅跳变复核失败：%s', symbol, exc)
+            _logger.warning('[DataStore] %s 合并后大幅跳变未经复核，保留现有文件', symbol)
+            return False
+        return self._write_history(path, merged, previous)
 
     # ── 内部：读取 ───────────────────────────────────────────
 
@@ -433,6 +666,97 @@ class DataStore:
             _logger.warning(f'[DataStore] 数据过期跳过 {len(stale_syms)} 只（疑似退市/停牌）：{stale_syms}')
         return result
 
+    @staticmethod
+    def _peek_last_date(path: Path) -> date | None:
+        """读取单个 Parquet 文件最新日期，按 mtime_ns 缓存避免重复 IO。"""
+        if not path.exists():
+            return None
+        try:
+            mtime_ns = path.stat().st_mtime_ns
+        except OSError:
+            return None
+        key = str(path)
+        cached = _PARQUET_LAST_DATE_MTIME_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1]
+        try:
+            idx = pd.read_parquet(path, columns=['close']).index
+            latest = idx.max().date() if not idx.empty else None
+        except Exception:
+            latest = None
+        _PARQUET_LAST_DATE_MTIME_CACHE[key] = (mtime_ns, latest)
+        return latest
+
+    def inspect_freshness(
+        self,
+        symbols: list[str],
+        reference_symbol: str = 'SPY',
+    ) -> dict:
+        """只读检查股票池与基准的本地行情新鲜度，不触发任何网络请求。"""
+        target_date = self._last_trading_day()
+        market_status = get_us_market_status()
+        spy_date = self._peek_last_date(self.stocks_dir / f'{reference_symbol}.parquet')
+
+        stale_cutoff = target_date - timedelta(days=30)
+        up_to_date_count = 0
+        behind_recent_count = 0
+        long_stale_count = 0
+        missing_count = 0
+        behind_recent_symbols: list[str] = []
+        missing_symbols: list[str] = []
+        max_pool_date: date | None = None
+
+        for sym in symbols:
+            latest = self._peek_last_date(self.stocks_dir / f'{sym}.parquet')
+            if latest is None:
+                missing_count += 1
+                missing_symbols.append(sym)
+                continue
+            if max_pool_date is None or latest > max_pool_date:
+                max_pool_date = latest
+            if latest >= target_date:
+                up_to_date_count += 1
+            elif latest >= stale_cutoff:
+                behind_recent_count += 1
+                behind_recent_symbols.append(sym)
+            else:
+                long_stale_count += 1
+
+        local_as_of = spy_date or max_pool_date
+        lag_trading_days = (
+            count_us_trading_days_between(local_as_of, target_date)
+            if local_as_of is not None else None
+        )
+        needs_sync = (
+            spy_date is None
+            or (lag_trading_days is not None and lag_trading_days > 0)
+            or missing_count > 0
+            or behind_recent_count > 0
+        )
+        if spy_date is None or (lag_trading_days is not None and lag_trading_days > 0):
+            status = 'behind'
+        elif missing_count > 0 or behind_recent_count > 0:
+            status = 'partial'
+        else:
+            status = 'up_to_date'
+
+        return {
+            'status': status,
+            'needs_sync': needs_sync,
+            'local_as_of': local_as_of.isoformat() if local_as_of else None,
+            'spy_date': spy_date.isoformat() if spy_date else None,
+            'target_date': target_date.isoformat(),
+            'lag_trading_days': lag_trading_days,
+            'total_symbols': len(symbols),
+            'up_to_date_count': up_to_date_count,
+            'behind_recent_count': behind_recent_count,
+            'long_stale_count': long_stale_count,
+            'missing_count': missing_count,
+            'behind_recent_symbols': behind_recent_symbols,
+            'missing_symbols': missing_symbols,
+            'market_status': market_status,
+        }
+
     # ── 内部：工具函数 ────────────────────────────────────────
 
     def _date_range(self, symbol: str) -> tuple[date | None, date | None]:
@@ -452,17 +776,17 @@ class DataStore:
 
     @staticmethod
     def _last_trading_day() -> date:
-        today  = date.today()
-        offset = {0: 3, 6: 2}.get(today.weekday(), 1)   # 周一→3, 周日→2, 其余→1
-        return today - timedelta(days=offset)
+        """返回截至当前美东时间最近一个已收盘的美股交易日（跳过周末与 NYSE 假日）。"""
+        return last_closed_us_trading_day()
 
     @staticmethod
     def _cap_end(end: str = None) -> str:
-        """将 end 限制到最近交易日，防止请求未来数据。"""
-        last = date.today() - timedelta(
-            days={0: 3, 6: 2}.get(date.today().weekday(), 1)
-        )
-        cap = last.strftime('%Y-%m-%d')
+        """将 end 限制到最近已收盘交易日，防止请求或写入未收盘/未来数据。"""
+        cap = DataStore._last_trading_day().strftime('%Y-%m-%d')
+        return cap if end is None else min(end, cap)
+
+    def _cap_end_for_instance(self, end: str = None) -> str:
+        cap = self._last_trading_day().strftime('%Y-%m-%d')
         return cap if end is None else min(end, cap)
 
     @staticmethod
@@ -472,13 +796,20 @@ class DataStore:
             if n == 1:
                 df = raw.copy()
                 if isinstance(df.columns, pd.MultiIndex):
-                    df.columns = [c[0].lower() for c in df.columns]
+                    ticker_level = next((i for i in range(df.columns.nlevels)
+                                         if sym in df.columns.get_level_values(i)), None)
+                    if ticker_level is None:
+                        return None
+                    df = df.xs(sym, axis=1, level=ticker_level).copy()
+                    df.columns = [c.lower() for c in df.columns]
                 else:
                     df.columns = [c.lower() for c in df.columns]
             else:
                 df = raw[sym].copy()
                 df.columns = [c.lower() for c in df.columns]
 
+            if not df.columns.is_unique:
+                return None
             df = df[['open', 'high', 'low', 'close', 'volume']].dropna()
             if df.index.tz is not None:
                 df.index = df.index.tz_localize(None)
@@ -486,25 +817,201 @@ class DataStore:
         except Exception:
             return None
 
+    def probe_benchmark_ready(
+        self, target_date: str | date, benchmark: str = 'SPY'
+    ) -> tuple[bool, str | None]:
+        """预检 Yahoo Finance 是否已发布 target_date 的完整基准日线（含 Close/Adj Close）。"""
+        target_d = date.fromisoformat(target_date) if isinstance(target_date, str) else target_date
+        target_str = target_d.strftime('%Y-%m-%d')
+        probe_start = (target_d - timedelta(days=7)).strftime('%Y-%m-%d')
+        end_exclusive = (target_d + timedelta(days=1)).strftime('%Y-%m-%d')
+
+        try:
+            raw = yf.download(
+                [benchmark],
+                start=probe_start,
+                end=end_exclusive,
+                auto_adjust=False,
+                progress=False,
+                threads=False,
+            )
+        except Exception as exc:
+            _logger.warning('[DataStore] 基准 %s 预检下载失败：%s', benchmark, exc)
+            return False, f'无法从 Yahoo Finance 获取基准 {benchmark} 行情，请检查网络或稍后重试'
+
+        if raw is None or raw.empty:
+            return False, f'无法从 Yahoo Finance 获取基准 {benchmark} 行情，请检查网络或稍后重试'
+
+        df = raw.copy()
+        if isinstance(df.columns, pd.MultiIndex):
+            ticker_level = next(
+                (i for i in range(df.columns.nlevels) if benchmark in df.columns.get_level_values(i)),
+                None,
+            )
+            if ticker_level is None:
+                return False, f'无法从 Yahoo Finance 获取基准 {benchmark} 行情，请检查网络或稍后重试'
+            df = df.xs(benchmark, axis=1, level=ticker_level).copy()
+
+        df.columns = [str(c).lower() for c in df.columns]
+        if not df.columns.is_unique:
+            return False, f'Yahoo Finance 返回的 {target_str} 基准 {benchmark} 日线数据不完整，请稍后重试'
+
+        if df.index.tz is not None:
+            df.index = df.index.tz_localize(None)
+        df.index = pd.to_datetime(df.index).normalize()
+
+        target_ts = pd.Timestamp(target_d)
+        if target_ts not in df.index:
+            latest_valid = '未知'
+            if 'close' in df.columns:
+                valid_close = pd.to_numeric(df['close'], errors='coerce').dropna()
+                if not valid_close.empty:
+                    latest_valid = valid_close.index.max().date().isoformat()
+            return False, f'Yahoo Finance 尚未发布 {target_str} 日线数据（{benchmark} 最新仅至 {latest_valid}），请稍后重试'
+
+        row = df.loc[target_ts]
+        if isinstance(row, pd.DataFrame):
+            row = row.iloc[-1]
+
+        def _is_valid_pos(col: str) -> bool:
+            if col not in row.index:
+                return False
+            try:
+                val = float(row[col])
+            except (TypeError, ValueError):
+                return False
+            return bool(np.isfinite(val) and val > 0)
+
+        if not _is_valid_pos('close') or ('adj close' in row.index and not _is_valid_pos('adj close')):
+            return (
+                False,
+                f'Yahoo Finance 尚未发布 {target_str} 日线收盘价（{benchmark} Close/Adj Close 为空），请稍后重试',
+            )
+
+        if not all(_is_valid_pos(c) for c in ('open', 'high', 'low')):
+            return False, f'Yahoo Finance 返回的 {target_str} 基准 {benchmark} 日线数据不完整，请稍后重试'
+
+        try:
+            vol = float(row['volume']) if 'volume' in row.index else float('nan')
+        except (TypeError, ValueError):
+            vol = float('nan')
+        if not (np.isfinite(vol) and vol >= 0):
+            return False, f'Yahoo Finance 返回的 {target_str} 基准 {benchmark} 日线数据不完整，请稍后重试'
+
+        return True, None
+
 
 # ── CLI：独立运行更新数据 ─────────────────────────────────────
 
-if __name__ == '__main__':
+def run_cli(argv: list[str] | None = None) -> int:
     import argparse
-    from core.universe import get_tickers
+    import time
+    from core import universe as _universe
 
-    parser = argparse.ArgumentParser(description='Parquet 数据更新工具')
+    logging.basicConfig(level=logging.INFO, format='%(message)s')
+
+    parser = argparse.ArgumentParser(description='美股 Parquet 行情补齐与增量更新工具')
     parser.add_argument('--universe', default='sp500+ndx',
                         help='股票池（默认 sp500+ndx）')
-    parser.add_argument('--start',   default='2022-01-01',
-                        help='历史起始日期（默认 2022-01-01）')
-    parser.add_argument('--end',     default=None,
-                        help='结束日期（默认今天）')
-    args = parser.parse_args()
+    parser.add_argument('--start', default='2022-01-01',
+                        help='新股/首次下载历史起始日期（默认 2022-01-01）')
+    parser.add_argument('--end', default=None,
+                        help='结束日期（默认最近已收盘美股交易日）')
+    parser.add_argument('--include-key-etfs', action='store_true',
+                        help='同时补齐关键宽基指数与行业 ETF（SPY/QQQ/IWM/^VIX/11行业ETF）')
+    parser.add_argument('--check-gaps', action='store_true',
+                        help='对照 SPY 交易日历检测并补齐近一年内丢失的中间交易日空洞')
+    parser.add_argument('--full-history', action='store_true',
+                        help='同时检查并向前补齐早于本地首日的历史（默认仅增量补尾部与空洞，避免新股反复重拉）')
+    parser.add_argument('--force-refresh-recent-days', type=int, default=0,
+                        help='强制重拉最近 N 个交易日（用于校正盘后复权/成交量微调）')
+    parser.add_argument('--refresh-constituents', action='store_true',
+                        help='先联网刷新指数成分股清单（默认优先用本地缓存，缺失时自动联网）')
+    args = parser.parse_args(argv)
 
-    tickers = list(set(get_tickers(args.universe) + ['SPY']))
-    print(f'\n更新 {len(tickers)} 只股票（{args.start} → {args.end or "今天"}）...')
+    t0 = time.monotonic()
+    tickers = _universe.get_tickers(args.universe, local_only=not args.refresh_constituents)
+    all_syms = list(dict.fromkeys(
+        tickers + ['SPY'] + (list(KEY_ETF_SYMBOLS) if args.include_key_etfs else [])
+    ))
 
     store = DataStore()
-    store.update(tickers, args.start, args.end)
-    print('\n完成。')
+    before = store.inspect_freshness(tickers)
+    target_date = args.end or before.get('target_date')
+    print(
+        f'\n[美股补齐] 池={args.universe}（{len(all_syms)} 只）| '
+        f'本地截止={before.get("local_as_of") or "无"} → 目标收盘日={target_date} | '
+        f'待补={before.get("behind_recent_count", 0)} 缺失={before.get("missing_count", 0)} | '
+        f'空洞检测={"开启" if args.check_gaps else "关闭"}',
+        flush=True,
+    )
+
+    # 若目标日为最新已收盘交易日且本地 SPY 落后，预检上游是否已发布；
+    # 即使今日尚未发布，也继续尝试补齐历史欠账日（不因最新日未出而卡死多日回补）
+    if args.end is None and before.get('target_date'):
+        pre_spy = before.get('spy_date')
+        if pre_spy is None or pre_spy < before['target_date']:
+            ready, reason = store.probe_benchmark_ready(before['target_date'], benchmark='SPY')
+            if not ready:
+                print(f'  [提示] {reason}；仍将尝试补齐此前缺失的已收盘交易日...', flush=True)
+
+    stats = {'total': 0, 'written': 0, 'failed': 0}
+
+    def _on_progress(prog: dict):
+        stats['total'] = int(prog.get('total_symbols', stats['total']))
+        stats['written'] = int(prog.get('written_symbols', stats['written']))
+        stats['failed'] = int(prog.get('failed_symbols', stats['failed']))
+        if prog.get('phase') == 'downloading':
+            print(
+                f'  进度：批次 {prog["current_batch"]}/{prog["total_batches"]} · '
+                f'{prog["completed_symbols"]}/{prog["total_symbols"]} 只（写入 {prog["written_symbols"]}）',
+                flush=True,
+            )
+
+    store.update(
+        all_syms,
+        start=args.start,
+        end=args.end,
+        force_refresh_recent_days=max(0, int(args.force_refresh_recent_days or 0)),
+        batch_size=100,
+        progress_cb=_on_progress,
+        check_gaps=bool(args.check_gaps),
+        backfill_history=bool(args.full_history),
+    )
+
+    # 增量补齐完全缺失的股票基本信息（受 max_fetch 限速）
+    info_updated = 0
+    try:
+        info_updated = _universe.refresh_missing_stock_info(tickers, max_fetch=80)
+    except Exception as exc:
+        print(f'  [提示] 补全股票信息跳过：{exc}', flush=True)
+
+    # 清理因子扫描磁盘缓存与旧 unfillable 标记，确保页面立即可见最新行情
+    try:
+        from web.services import factor_svc
+        factor_svc.invalidate_cache()
+    except Exception:
+        pass
+    try:
+        unfillable_file = store.root / '.sync_unfillable.json'
+        if unfillable_file.exists():
+            unfillable_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    after = store.inspect_freshness(tickers)
+    elapsed = round(time.monotonic() - t0, 1)
+    print(
+        f'\n[美股补齐完成] 耗时 {elapsed}s | 写入 {stats["written"]}/{stats["total"]} 只'
+        + (f' · 无数据 {stats["failed"]} 只' if stats['failed'] else '')
+        + (f' · 补全基本信息 {info_updated} 只' if info_updated else '')
+        + f' | 最新={after.get("up_to_date_count")}/{after.get("total_symbols")}'
+        + f' · 截止={after.get("local_as_of") or "无"}'
+        + f' · 待补={after.get("behind_recent_count", 0)} · 缺失={after.get("missing_count", 0)}',
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(run_cli())

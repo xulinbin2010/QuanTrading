@@ -22,7 +22,7 @@ import warnings
 from datetime import date, timedelta
 import pandas as pd
 from strategies.rs_momentum import RSMomentum
-from core.universe import get_tickers, get_stock_info
+from core.universe import get_tickers, get_stock_info, is_non_tradable_symbol
 from core.data_store import DataStore
 from core.insider import get_insider_buys, score_to_stars
 from core.fmt import lj, rj
@@ -68,7 +68,7 @@ def run_scanner(
         print('SPY 数据获取失败')
         return
 
-    data = {sym: df for sym, df in all_data.items() if sym != 'SPY'}
+    data = {sym: df for sym, df in all_data.items() if sym != 'SPY' and not is_non_tradable_symbol(sym)}
 
     # ── 内部人士买入数据 ─────────────────────────────────────
     insider_map: dict[str, dict] = {}

@@ -1,9 +1,17 @@
-import { useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
 import { getRiskDashboard } from '../api/client'
+import FearGreedGauge, { type FearGreedData } from '../components/FearGreedGauge'
+import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import RiskThermometer from '../components/RiskThermometer'
 import LeverageMonitor from './LeverageMonitor'
+
+const RISK_BASE_RULES = [
+  '综合灯号采用「风险共振」规则：任一维度进入高风险，或至少两个维度同时处于警惕，即升级为高风险。',
+  '组合结构相关性自动读取本地「模拟盘持仓」权重（空仓时仅作参考代理，不计入综合灯号）。',
+  '本页仅读取本地风险快照缓存（秒开、不联网）；如需更新数据，请前往「任务调度」运行「风险快照预热」（risk_snapshot）。',
+  '本页仅提供风险监控与决策辅助，不会自动卖出、减仓或改动任何策略参数。',
+]
 
 type Level = 'low' | 'mid' | 'high' | 'unknown'
 
@@ -30,6 +38,7 @@ type RiskDashboard = {
   }
   thermometer: unknown
   leverage: unknown
+  fear_greed?: FearGreedData
   automated_action: boolean
 }
 
@@ -78,14 +87,25 @@ function formatTime(value?: string) {
 function Overview({ data }: { data: RiskDashboard }) {
   const global = levelStyle(data.overall.level)
   const source = data.data_quality.portfolio_source
-  const sourceLabel = source === 'ib' ? 'IB 真实持仓' : source === 'ai_universe' ? 'AI 关注池代理' : '无组合数据'
+  const sourceLabel =
+    source === 'paper' ? '本地模拟盘持仓'
+    : source === 'ib' ? '模拟组合持仓'
+    : '无组合数据'
 
   return (
     <div className="space-y-5">
       <div className={`rounded-xl border px-5 py-4 ${global.band}`}>
         <div className="flex items-start justify-between gap-4 flex-wrap">
           <div>
-            <div className="text-sm text-slate-400">综合风险状态</div>
+            <HoverTip
+              title="综合风险灯号（风险共振规则）"
+              body="综合「市场环境、组合结构、美股杠杆压力」三维度评分：任一维度高风险，或至少两维度同时进入警惕时升级为高风险。仅作观测预警，不触发自动交易。"
+            >
+              <div className="inline-flex items-center text-sm text-slate-400 cursor-help">
+                综合风险状态
+                <TipHintIcon />
+              </div>
+            </HoverTip>
             <div className="flex items-center gap-3 mt-1">
               <span className={`w-3 h-3 rounded-full ${global.dot}`} />
               <span className={`text-3xl font-semibold ${global.text}`}>{data.overall.label}</span>
@@ -119,6 +139,8 @@ function Overview({ data }: { data: RiskDashboard }) {
         })}
       </div>
 
+      <FearGreedGauge data={data.fear_greed} />
+
       <div>
         <h2 className="text-sm font-semibold text-white mb-2">按仓位类型给出的行动建议</h2>
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -135,18 +157,11 @@ function Overview({ data }: { data: RiskDashboard }) {
         </div>
       </div>
 
-      {source !== 'ib' && (
+      {source !== 'paper' && source !== 'ib' && (
         <div className="rounded-lg border border-yellow-800/60 bg-yellow-950/20 px-4 py-3 text-sm text-yellow-300">
-          当前组合结构来源为「{sourceLabel}」。它只作为观察代理，不应据此触发真实持仓减仓；连接 IB 后才会按实际持仓市值权重计算。
+          当前组合结构来源为「{sourceLabel}」（模拟盘当前空仓时作为板块观察代理，不计入综合风险灯号）。在「持仓总览」推进模拟盘并产生持仓后，将按模拟盘持仓市值权重计算相关性。
         </div>
       )}
-
-      <div className="text-sm text-slate-400 space-y-1">
-        <div>· 组合数据：{sourceLabel}；风险温度计更新于 {data.data_quality.thermometer_updated_at || '—'}。</div>
-        <div>· 杠杆数据更新于 {formatTime(data.data_quality.leverage_generated_at)}；行情质量：{data.data_quality.market_data_quality || 'unknown'}{data.data_quality.leverage_is_stale ? '（当前为 stale cache）' : ''}。</div>
-        <div>· 综合灯号采用“风险共振”规则：任一维度高风险，或至少两个维度同时警惕，才升级为高风险。</div>
-        <div>· 本页只提供 monitoring 与决策辅助，不会自动卖出、自动减仓或修改策略参数。</div>
-      </div>
     </div>
   )
 }
@@ -155,9 +170,6 @@ export default function RiskMonitor() {
   const [params, setParams] = useSearchParams()
   const requested = params.get('tab')
   const tab: Tab = TABS.some(item => item.key === requested) ? requested as Tab : 'overview'
-  const qc = useQueryClient()
-  const [refreshing, setRefreshing] = useState(false)
-  const [refreshError, setRefreshError] = useState<string | null>(null)
   const { data, isLoading, error } = useQuery<RiskDashboard>({
     queryKey: ['risk-dashboard'],
     queryFn: () => getRiskDashboard(false),
@@ -170,40 +182,29 @@ export default function RiskMonitor() {
     setParams(next === 'overview' ? {} : { tab: next }, { replace: true })
   }
 
-  const refreshAll = async () => {
-    setRefreshing(true)
-    setRefreshError(null)
-    try {
-      const fresh = await getRiskDashboard(true)
-      qc.setQueryData(['risk-dashboard'], fresh)
-      qc.setQueryData(['risk-thermometer'], fresh.thermometer)
-      qc.setQueryData(['leverage-dashboard'], fresh.leverage)
-    } catch (err: unknown) {
-      const e = err as { response?: { data?: { detail?: string } }; message?: string }
-      setRefreshError(e.response?.data?.detail || e.message || '刷新失败')
-    } finally {
-      setRefreshing(false)
-    }
-  }
-
   return (
     <div className="space-y-5">
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
+      <div>
+        <div className="flex items-center gap-2">
           <h1 className="text-lg font-semibold text-white">风险监控 🛡️</h1>
-          <p className="text-sm text-slate-400 mt-1">
-            分层观察市场环境、组合结构与跨市场杠杆压力；综合灯号用于识别风险共振。
-          </p>
+          <PageRuleTip
+            title="风险监控规则与数据时效"
+            items={[
+              ...RISK_BASE_RULES,
+              ...(data ? [
+                `风险温度计更新：${data.data_quality.thermometer_updated_at || '—'} · 杠杆数据更新：${formatTime(data.data_quality.leverage_generated_at)}（行情质量 ${data.data_quality.market_data_quality || 'unknown'}${data.data_quality.leverage_is_stale ? ' · stale cache' : ''}）`,
+              ] : []),
+            ]}
+          />
         </div>
-        <button onClick={refreshAll} disabled={refreshing}
-          className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-sm font-medium transition-colors disabled:opacity-50">
-          {refreshing ? '刷新中…' : '↻ 全部刷新'}
-        </button>
+        <p className="text-sm text-slate-400 mt-1">
+          分层观察市场环境、组合结构与美股杠杆压力；综合灯号用于识别风险共振。
+        </p>
       </div>
 
-      {(refreshError || error) && (
+      {error && (
         <div className="rounded-lg border border-red-800/60 bg-red-950/30 px-3 py-2 text-sm text-red-300">
-          {refreshError || (error as Error)?.message || '风险数据加载失败'}
+          {(error as Error)?.message || '风险数据加载失败'}
         </div>
       )}
 

@@ -1,25 +1,22 @@
 """
-自动交易模块：扫描信号 → 自动下单（模拟盘）
+自动交易模块：扫描信号 → 自动下单（IBKR 实盘/模拟盘）
 
-执行时机（日线策略）：
-  每天盘前跑一次（北京时间晚 9:00 = 美东早 9:00，开盘前 30 分钟）：
-      uv run python auto_trader.py --run
+执行时机（日线策略，美东早盘企稳窗口，全走 America/New_York 自动夏/冬令时）：
+  1. 美东 08:45（夏 20:45 / 冬 21:45）盘前预览 + 刷新待确认出场（不下单）：
+       uv run python auto_trader.py --dry-run --refresh-exits
+  2. 美东 10:05（夏 22:05 / 冬 23:05）仅执行出场（-25% 灾难硬止损）：
+       uv run python auto_trader.py --run --exits-only
+  3. 美东 10:15（夏 22:15 / 冬 23:15）仅执行买入（双向跳空护栏 + DAY 限价单）：
+       uv run python auto_trader.py --run --entries-only
+  4. 美东 10:45（夏 22:45 / 冬 23:45）成交确认 + 超时未成交买单撤单：
+       uv run python confirm_fills.py --cancel-unfilled-buys
 
   订单类型自动选择：
-    - 盘前（美东 9:30 前）→ OPG 开盘集合竞价单，9:30 自动成交
-    - 盘中（美东 9:30-16:00）→ DAY 市价单，立即成交
-
-  可选：提前预览信号（不下单）：
-      uv run python auto_trader.py --dry-run
-
-用法：
-  uv run python auto_trader.py --dry-run                          # 扫描信号，不下单
-  uv run python auto_trader.py --run                              # 正式下单
-  uv run python auto_trader.py --run --held NVDA AMD              # 同时监控持仓报警
-  uv run python auto_trader.py --run --extra SNDK TSM             # 追加非 S&P500 股票
-  uv run python auto_trader.py --dry-run --universe nasdaq100     # 切换股票池
+    - 盘中（美东 9:30-16:00）→ DAY 限价买单（含双向偏离护栏 ±3%）/ DAY 市价灾难止损卖单
+    - 盘前（美东 9:30 前）   → OPG 开盘集合竞价限价单（手动盘前运行兼容）
 """
 import argparse
+import math
 import warnings
 from datetime import datetime, timezone, timedelta, date
 from zoneinfo import ZoneInfo
@@ -31,9 +28,16 @@ from core.account import Account
 from core.trading import Trading
 from core.database import Database
 from core.data_store import DataStore
-from core.universe import get_tickers, get_stock_info
+from core.universe import get_tickers, get_stock_info, is_non_tradable_symbol
 from core.insider import get_insider_buys
-from core.earnings import prefetch_earnings, has_upcoming_earnings
+from core.earnings import (
+    prefetch_earnings,
+    prefetch_earnings_detail,
+    has_upcoming_earnings,
+    check_earnings_block,
+    format_holding_earnings_badge,
+)
+from core.market_calendar import et_today, is_us_trading_day
 from strategies.rs_momentum import RSMomentum
 from strategies.factors.atr import compute_atr
 from core.market_regime import compute_mss, mss_label
@@ -95,15 +99,11 @@ CASH_EQUIV = {'SGOV', 'BIL', 'USFR'}
 
 # ══════════════════════════════════════════════════════
 
-# AI 优先池成员加载 + 入场得分 + 槽位分配统一收敛到 core/pool_policy。
-# 此处重新导出 _load_ai_priority_set，保持 backtest_rs 旧 import 不破。
+# 策略池与槽位分配统一收敛到 core/pool_policy（纯客观单池）
 from core.pool_policy import (
-    load_ai_priority_set as _load_ai_priority_set,
-    load_ai_tracker_boost_map,
     build_pool_policies,
     classify as _classify_pool,
     sort_key as _pool_sort_key,
-    ai_theme_brake_now,
     PoolAllocator,
 )
 
@@ -111,7 +111,7 @@ from core.pool_policy import (
 def scan_signals(
     held_symbols:     list[str],
     extra:            list[str] = None,
-    universe:         str       = 'ai',
+    universe:         str       = 'sp500+ndx',
     min_cap_b:        float     = None,    # 最小市值（十亿 USD），如 10
     max_cap_b:        float     = None,    # 最大市值（十亿 USD），如 500
     deny_industries:  list[str] = None,    # 拒绝行业，如 ['Software—Application']
@@ -124,14 +124,17 @@ def scan_signals(
     tickers = get_tickers(universe, extra=extra)
     for s in held_symbols:
         s = s.upper()
+        if is_non_tradable_symbol(s):
+            continue
         if s not in tickers:
             tickers.append(s)
 
-    # ── 通过本地缓存获取数据 ──────────────────────────────────
-    dl_start = (date.today() - timedelta(days=400)).strftime('%Y-%m-%d')
-    dl_end   = date.today().strftime('%Y-%m-%d')
+    # ── 通过本地缓存获取数据（统一用美东日期，防止冬令时跨零点偏移）──
+    _today_et = et_today()
+    dl_start = (_today_et - timedelta(days=400)).strftime('%Y-%m-%d')
+    dl_end   = _today_et.strftime('%Y-%m-%d')
 
-    all_syms = list(set(tickers + ['SPY', '^VIX', 'SMH']))
+    all_syms = list(set(tickers + ['SPY', '^VIX']))
     store    = DataStore()
     all_data = store.get(all_syms, start=dl_start, end=dl_end,
                          force_refresh_recent_days=force_refresh_recent_days)
@@ -166,8 +169,7 @@ def scan_signals(
         else:
             print(f"  VIX={vix_close:.1f}（安全线 <{config.VIX_BRAKE_LEVEL:.0f}）")
 
-    # ── 运行策略 ──────────────────────────────────────────────
-    # 双路扫描:SP500 普通票走严格(默认 5 条件) / AI 优先池走宽松(近高点-15%, 放量条件取消)
+    # ── 运行策略（全池统一严格扫描，无主观优先池特权）────────────────
     from web.services.factor_svc import get_factor_params_from_db
     rs_params = get_factor_params_from_db('rs_score')
     common_kw = dict(
@@ -175,24 +177,12 @@ def scan_signals(
         rs_weights=str(rs_params.get('weights', '') or ''),
         vol_shrink_ratio=config.VOL_SHRINK_RATIO,
     )
-    # AI 主题熔断:SMH/SPY 相对强度跌破 MA → AI 池降级(回退严格扫描 + 取消行业豁免,不清空信号)
-    _smh_df = all_data.get('SMH')
-    _smh_close = _smh_df['close'] if _smh_df is not None else None
-    ai_theme_brake = ai_theme_brake_now(_smh_close, spy_close)
-    if ai_theme_brake:
-        print(f"  [AI主题熔断] SMH/SPY 相对强度跌破 MA{getattr(config,'AI_THEME_BRAKE_MA',50)}"
-              f" → AI 优先池降级(严格扫描+取消行业豁免,已有信号不清空)")
-
-    # PoolPolicy 驱动:每池一套扫描参数,候选按所属池打 pool/rank_tier 标签。
-    policies = build_pool_policies(ai_theme_brake=ai_theme_brake)
-    ai_set   = next((p.members for p in policies if p.name == 'ai_priority'), set()) or set()
+    policies = build_pool_policies()
     pool_strategies: dict[str, RSMomentum] = {}
     for p in policies:
         strat = RSMomentum(**common_kw, **p.signal_params)
         strat.set_spy(spy_close)
         pool_strategies[p.name] = strat
-    if ai_set:
-        print(f"  [AI优先池] 加载 {len(ai_set)} 只,走宽松扫描(近高点-15%、不要求放量)")
 
     buy_signals = []
     sell_alerts = []
@@ -202,15 +192,14 @@ def scan_signals(
     signal_map  = {}   # symbol → signal 值，供 execute() 对真实 IB 持仓补充卖出报警
 
     for symbol, df in all_data.items():
-        if symbol == 'SPY' or symbol in CASH_EQUIV:
+        if symbol == 'SPY' or symbol in CASH_EQUIV or is_non_tradable_symbol(symbol):
             continue
         try:
             if len(df) < 80:
                 continue
-            pol            = _classify_pool(symbol, policies)
-            is_ai_priority = pol.name == 'ai_priority'
-            strat          = pool_strategies[pol.name]
-            result         = strat.generate_signals(df)
+            pol    = _classify_pool(symbol, policies)
+            strat  = pool_strategies[pol.name]
+            result = strat.generate_signals(df)
             latest    = result.iloc[-1]
             sig       = latest['signal']
             rs        = latest['rs_score']
@@ -233,7 +222,6 @@ def scan_signals(
                     'drawdown_from_high': float(latest.get('drawdown_from_high', -0.15)),
                     'pool':             pol.name,
                     'rank_tier':        pol.rank_tier,
-                    'ai_priority':      is_ai_priority,   # = (rank_tier==0)，保留供 execute 豁免/前端用
                 })
             if symbol in held_symbols and sig == -1:
                 sell_alerts.append({
@@ -249,7 +237,7 @@ def scan_signals(
     breadth_pct = None
     n_above = n_total = 0
     for sym, df in all_data.items():
-        if sym in ('SPY', '^VIX') or sym in CASH_EQUIV or len(df) < 201:
+        if sym in ('SPY', '^VIX') or sym in CASH_EQUIV or is_non_tradable_symbol(sym) or len(df) < 201:
             continue
         ma200 = df['close'].rolling(200).mean().iloc[-1]
         if pd.notna(ma200):
@@ -322,24 +310,11 @@ def scan_signals(
             print(f"  [过滤] 市值/行业过滤移除 {n_removed} 只，剩余 {len(filtered)} 只买入候选")
         buy_signals = filtered
 
-    # ── AI 追踪器加成（保留为 config 可调项，仅影响 AI 池内次序）──────────────────
-    ai_boost_map = load_ai_tracker_boost_map()
-    if ai_boost_map:
-        ai_cnt = sum(1 for s in buy_signals if s['symbol'] in ai_boost_map)
-        if ai_cnt:
-            _bmax = getattr(config, 'ENTRY_AI_TRACKER_BOOST_MAX', 0.20)
-            print(f"  [AI关联] {ai_cnt} 只候选在 AI 股票池，AI 池内排序加成最高 +{_bmax*100:.0f}%")
-    for sig in buy_signals:
-        sig['ai_tracker_boost'] = ai_boost_map.get(sig['symbol'], 0.0)
-
-    # ── 复合入场得分排序（过滤后执行，insider_score / sector 已就位）────────────
-    # 排序 key = (rank_tier 升序, entry_score 降序):
-    #   - 跨池次序由 rank_tier 承载(AI 池 tier=0 绝对置顶,替代旧 ai_priority_bonus +0.5)
-    #   - 同池内按 entry_score = rs × (1+量比+近高点+内幕+AI追踪器加成) 排(权重从 config 读)
+    # ── 复合入场得分排序（客观：rs × (1 + 量比 + 近高点 + 内幕)）────────────
     buy_signals.sort(key=_pool_sort_key)
 
-    # ── 财报日期预取（批量缓存，execute 阶段直接用缓存）────────────────────────
-    if buy_signals and config.EARNINGS_AVOID_DAYS > 0:
+    # ── 财报日期预取（批量缓存，execute 阶段直接用缓存；内部复用 BMO/AMC 详情缓存）──
+    if buy_signals and (config.EARNINGS_AVOID_DAYS > 0 or getattr(config, 'EARNINGS_POST_COOLDOWN_DAYS', 1) > 0):
         prefetch_earnings([s['symbol'] for s in buy_signals])
 
     # ── 市场强度评分（MSS）────────────────────────────────────────────────────
@@ -351,7 +326,6 @@ def scan_signals(
             '_signal_map': signal_map, '_rs_scores': rs_scores, 'spy_brake': spy_brake,
             '_vix': vix_close, '_vix_brake': vix_brake,
             '_breadth': breadth_pct, '_breadth_cap': breadth_cap,
-            '_ai_theme_brake': ai_theme_brake,
             '_mss': mss}
 
 
@@ -369,10 +343,49 @@ def market_is_open(ib) -> bool:
 def get_order_tif(ib) -> str:
     """
     根据当前时间选择订单有效期：
-      盘中 (9:30-16:00 ET)  → DAY  （当天市价成交）
+      盘中 (9:30-16:00 ET)  → DAY  （早盘双向护栏限价买单 / 灾难止损市价卖单）
       盘前/盘后/周末        → OPG  （下一个开盘集合竞价成交）
     """
     return 'DAY' if market_is_open(ib) else 'OPG'
+
+
+def _fetch_live_price(ib, symbol: str) -> tuple[float | None, str]:
+    """获取盘中实时参考价：优先 IB 1分钟 K 线（免 Level1 订阅），失败降级 yfinance fast_info。
+
+    返回 (price, source)；两者均失败时返回 (None, 'unavailable')，调用方必须安全跳过、禁止盲目下单。
+    """
+    # 1. 优先 IB 1 分钟历史柱（useRTH=True 仅取常规交易时段）
+    try:
+        from ib_insync import Stock
+        contract = Stock(symbol, 'SMART', 'USD')
+        bars = ib.reqHistoricalData(
+            contract,
+            endDateTime='',
+            durationStr='1 D',
+            barSizeSetting='1 min',
+            whatToShow='TRADES',
+            useRTH=True,
+        )
+        if bars:
+            px = float(bars[-1].close)
+            if not math.isnan(px) and px > 0:
+                return px, 'IB-1m'
+    except Exception:
+        pass
+
+    # 2. 降级 yfinance fast_info
+    try:
+        import yfinance as yf
+        fi = yf.Ticker(symbol).fast_info
+        raw_px = fi.get('lastPrice') if hasattr(fi, 'get') else getattr(fi, 'last_price', None)
+        if raw_px is not None:
+            px = float(raw_px)
+            if not math.isnan(px) and px > 0:
+                return px, 'yfinance'
+    except Exception:
+        pass
+
+    return None, 'unavailable'
 
 
 def _handle_opg_partial_fills(ib, trader, opg_buy_trades: list):
@@ -439,14 +452,20 @@ def _handle_opg_partial_fills(ib, trader, opg_buy_trades: list):
         print(f"[补单监控] 已补挂 {补单_count} 笔 DAY 限价单")
 
 
-def execute(signals: dict, dry_run: bool = True, exits_only: bool = False):
+def execute(signals: dict, dry_run: bool = True, exits_only: bool = False,
+            entries_only: bool = False, refresh_exits: bool = False):
     """连接 IB Gateway，根据信号执行买卖单"""
     db   = Database()
     db.connect()
     conn = IBConnection()
     ib   = conn.connect()
     try:
-        _execute_inner(signals, dry_run, db, conn, ib, exits_only=exits_only)
+        _execute_inner(
+            signals, dry_run, db, conn, ib,
+            exits_only=exits_only,
+            entries_only=entries_only,
+            refresh_exits=refresh_exits,
+        )
     finally:
         try:
             conn.disconnect()
@@ -455,15 +474,21 @@ def execute(signals: dict, dry_run: bool = True, exits_only: bool = False):
         db.close()
 
 
-def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool = False):
+def _execute_inner(signals: dict, dry_run: bool, db, conn, ib,
+                   exits_only: bool = False, entries_only: bool = False,
+                   refresh_exits: bool = False):
 
     account   = Account(ib, db=db)
     trader    = Trading(ib, db=db)
     tif       = get_order_tif(ib)
-    tif_label = {'DAY': '盘中市价单', 'OPG': '开盘集合竞价单(OPG)'}[tif]
-    if exits_only:
+    tif_label = {'DAY': '盘中限价/市价单(DAY)', 'OPG': '开盘集合竞价单(OPG)'}[tif]
+    if entries_only:
+        print("  [仅入场模式] 只执行买入/补仓，不重复检查或提交出场单")
+    elif exits_only:
         print(f"  [仅出场模式] 只执行止损/卖出，不买入"
               f"{'（盘中 DAY 单，开盘后运行可即时成交）' if tif == 'DAY' else '（当前非盘中，出场单仍走 OPG，建议开盘后运行）'}")
+    elif dry_run and refresh_exits:
+        print("  [盘前预览+待确认刷新模式] 刷新待确认出场并标注持仓财报，绝不提交任何 IB 订单")
     print(f"  订单类型：{tif_label}")
 
     # ── MSS 自适应：根据市场强度动态覆盖仓位上限 ────────────────────────
@@ -496,7 +521,7 @@ def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool 
     # IB 真实持有的非现金等价股票数，未被 pending_sell_exits / exiting_syms 乐观扣减。
     # 下方槽位计算会按"预期卖出"提前腾槽，但 OPG 出场单是 LMT、可能不成交（如 DELL 连日挂
     # 全平单却始终未成交），导致仓位没真退却已补新仓 → 超过 MAX_POSITIONS。买入循环以本基线
-    # 做硬上限：真实持仓 + 本轮已买 ≥ 上限即停，不信任"预期会卖出"，宁可补仓延后一天。
+    # 做硬上限：只有 IB 已确认仓位释放后，真实持仓 + 本轮已买才允许达到上限。
     real_held_count = len(stock_positions)
     if cash_equiv_pos:
         sgov_value = sum(abs(p.position) * p.avgCost for p in cash_equiv_pos.values())
@@ -509,10 +534,11 @@ def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool 
     # 仅当卖出股数 ≥ 持仓股数(全平)才腾槽，部分卖出不腾。处理同 CASH_EQUIV：从 stock_positions
     # 移出 → 不占槽、不被止损/报警重复处理。自校正：卖单若已成交，持仓不在 stock_positions，不会误腾。
     _px = signals.get('_prices', {})
+    _today_et = et_today()
     pending_sell_exits = {}
     try:
         _sell_qty: dict[str, float] = {}
-        for _row in db.get_pending_orders(date.today().strftime('%Y-%m-%d')):
+        for _row in db.get_pending_orders(_today_et.strftime('%Y-%m-%d')):
             # (id, symbol, action, order_type, quantity, price, order_id)
             if _row[2] == 'SELL' and _row[3] in ('MKT', 'MOC'):
                 _sell_qty[_row[1]] = _sell_qty.get(_row[1], 0.0) + (_row[4] or 0.0)
@@ -615,9 +641,34 @@ def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool 
     # ── 预加载持仓历史数据（用于 EMA21 两日破位判定）──
     from core.data_store import DataStore
     held_syms   = [s for s in stock_positions if s not in CASH_EQUIV]
-    dl_start    = (date.today() - timedelta(days=400)).strftime('%Y-%m-%d')
-    held_data   = DataStore().get(held_syms, start=dl_start, end=date.today().strftime('%Y-%m-%d'),
-                                  auto_update=False) if held_syms else {}
+    dl_start    = (_today_et - timedelta(days=400)).strftime('%Y-%m-%d')
+    held_data   = (
+        DataStore().get(
+            held_syms,
+            start=dl_start,
+            end=_today_et.strftime('%Y-%m-%d'),
+            auto_update=False,
+        )
+        if held_syms and not entries_only else {}
+    )
+
+    # ── 持仓财报倒计时标注（仅醒目提示，不因临近财报自动清仓）──
+    holding_earnings_badges: dict[str, str] = {}
+    if held_syms and not entries_only:
+        try:
+            prefetch_earnings_detail(held_syms)
+            for sym in held_syms:
+                badge = format_holding_earnings_badge(sym, warn_days=5, today_et=_today_et)
+                if badge:
+                    holding_earnings_badges[sym] = badge
+        except Exception as _e:
+            print(f"  [warn] 持仓财报提示加载失败（不影响执行）：{_e}")
+    if holding_earnings_badges:
+        print(f"\n{'─'*54}")
+        print(f"  持仓财报窗口提醒（仅标注供人工决策，不自动卖出）：")
+        for sym, badge in holding_earnings_badges.items():
+            print(f"    [{sym}]  {badge}")
+        print(f"{'─'*54}")
 
     # ── 出场体系（半自动版）──────────────────────────────────────────
     # 全自动只剩一条不可否决的灾难硬止损（DISASTER_STOP_PCT，默认 -25%）兜底；
@@ -632,6 +683,8 @@ def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool 
     exit_list    = []   # 全自动卖出（仅灾难硬止损）
     pending_list = []   # 半自动待确认（-15% 硬止损 / EMA21 两日破位）
     for sym, pos in stock_positions.items():
+        if entries_only:
+            continue
         if sym in CASH_EQUIV:
             continue
         avg_cost  = pos.avgCost
@@ -678,7 +731,10 @@ def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool 
             })
 
     print(f"\n{'='*54}")
-    if exit_list:
+    if entries_only:
+        print("  [仅入场模式] 跳过灾难止损与待确认出场检查")
+        print(f"{'='*54}")
+    elif exit_list:
         print(f"  灾难硬止损触发（{DISASTER_STOP_PCT:.0%}，不可否决，自动卖出）：{len(exit_list)} 只")
         print(f"{'='*54}")
         for s in exit_list:
@@ -694,23 +750,28 @@ def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool 
     exit_orders.extend(exit_list)
 
     # ── 待确认出场：只写 DB 记录（不下单、不腾槽），Web UI 确认后才真正卖出 ──
-    if pending_list:
+    # dry_run 且 refresh_exits=True 时（08:45 ET 盘前预览），同样刷新 pending_exits 供人工提前决策，
+    # 但绝不提交任何 IB 订单（包括灾难止损留待 10:05 ET 执行）。
+    write_pending_exits = (not dry_run) or refresh_exits
+    if not entries_only and pending_list:
         print(f"\n  出场触发 → 待人工确认（-15%硬止损 / EMA{EMA_EXIT_PERIOD}两日破位）：{len(pending_list)} 只")
         for s in pending_list:
+            badge = holding_earnings_badges.get(s['symbol'], '')
+            reason_with_badge = f"{s['reason']} | {badge}" if badge else s['reason']
             print(f"  [{s['symbol']}]  均价 ${s['avg_cost']:.2f} → 现价 ${s['cur_price']:.2f}  "
-                  f"{s['return']:+.1%}  | {s['reason']}")
-            if dry_run:
+                  f"{s['return']:+.1%}  | {reason_with_badge}")
+            if not write_pending_exits:
                 print(f"  → [dry-run] 将挂「待确认出场」")
                 continue
             pe_id, created = db.upsert_pending_exit(
                 s['symbol'], s['qty'], s['avg_cost'], s['cur_price'],
-                s['return'], s['rule'], s['reason'])
+                s['return'], s['rule'], reason_with_badge)
             if pe_id is None:
                 print(f"  → 今日已人工选择「保留」，不重复提醒")
             else:
                 print(f"  → 已挂待确认（#{pe_id}，{'新建' if created else '刷新'}），"
                       f"请到 Web UI 持仓页确认卖出/保留")
-    if not dry_run:
+    if write_pending_exits and not entries_only:
         # 触发条件已消失（反弹回来/已手动卖出）的旧待确认记录自动作废
         n_exp = db.expire_stale_pending_exits([s['symbol'] for s in pending_list])
         if n_exp:
@@ -719,7 +780,7 @@ def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool 
     # Claude 情报（best-effort，约 1-3 分钟）：给缺情报的待确认记录拉
     # 个股新闻/板块龙头动向/系统性恐慌判断；失败不影响待确认记录本身，
     # Web UI 持仓页可手动重试。
-    if pending_list and not dry_run:
+    if pending_list and write_pending_exits:
         try:
             from web.services.intel_svc import enrich_pending_exits
             print(f"\n  [情报] 正在为待确认出场拉取 Claude 情报（新闻/龙头动向）…")
@@ -782,16 +843,9 @@ def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool 
     elif not buy_list:
         print(f"  今日无买入信号")
     else:
-        # ── PoolAllocator 统一槽位分配 ──────────────────────────────
-        # 结构性决策(全局上限/实仓硬闸/行业上限/池配额)交给 allocator;执行特定检查
-        # (已持仓/待卖/财报/qty)留在本循环——后者跳过的候选不消耗行业/池配额,故仅
-        # 真正下单后才 commit。MAX_NON_AI_POS 语义已迁移为 sp500_base 池配额(在 policy 内)。
-        # AI 主题熔断状态由 scan_signals 计算并随 signals 传入,execute 用同一状态构池(行业豁免一致)
-        policies = build_pool_policies(ai_theme_brake=signals.get('_ai_theme_brake', False))
-        ai_set   = next((p.members for p in policies if p.name == 'ai_priority'), set()) or set()
-        # 预播：当前持仓的行业分布(含 AI,与历史口径一致) + 非 AI 池存量
+        # ── PoolAllocator 统一槽位分配（纯客观单池，所有标的同受行业上限约束）──
+        policies = build_pool_policies()
         sector_counts: dict[str, int] = {}
-        non_ai_held = 0
         if stock_positions:
             pos_info = get_stock_info(list(stock_positions.keys()))
             for sym in stock_positions:
@@ -799,8 +853,6 @@ def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool 
                     continue  # 本次已触发止损/卖出，不计入行业占用
                 sec = (pos_info.get(sym, {}).get('sector') or 'Unknown')
                 sector_counts[sec] = sector_counts.get(sec, 0) + 1
-                if sym.upper() not in ai_set:
-                    non_ai_held += 1
 
         alloc = PoolAllocator(
             policies,
@@ -809,7 +861,6 @@ def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool 
             real_held_count=real_held_count,
             sector_cap=MAX_PER_SECTOR,
             sector_counts=sector_counts,
-            pool_counts={'sp500_base': non_ai_held},
         )
 
         opg_buy_trades: list = []   # [(symbol, orig_qty, limit_price, trade)] 供补单监控用
@@ -822,45 +873,83 @@ def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool 
                 print(f"  {alloc.stop_reason()}")
                 break
             symbol = sig['symbol']
+            if is_non_tradable_symbol(symbol):
+                print(f"  [{symbol}] 属于参考指数/不可交易符号，跳过")
+                continue
             if symbol in stock_positions:
                 print(f"  [{symbol}] 已持仓，跳过")
                 continue
             if symbol in pending_sell_exits:
                 print(f"  [{symbol}] 正在卖出（待成交市价单），不回补，跳过")
                 continue
-            # 行业上限(AI 池豁免) + 非 AI 池配额,统一在 allocator 判定
+            # 行业上限统一在 allocator 判定
             sec = sig.get('sector') or 'Unknown'
             _skip = alloc.structural_skip(sig)
             if _skip:
                 print(f"  [{symbol}] {_skip}")
                 continue
-            # 财报回避
-            if config.EARNINGS_AVOID_DAYS > 0 and has_upcoming_earnings(symbol, config.EARNINGS_AVOID_DAYS):
-                print(f"  [{symbol}] 财报将在 {config.EARNINGS_AVOID_DAYS} 日内，跳过")
-                continue
+            # 财报回避（交易日口径 + BMO/AMC 精准识别 + 昨日AMC/今日BMO刚发财报冷却）
+            _avoid_days = config.EARNINGS_AVOID_DAYS
+            _cooldown_days = getattr(config, 'EARNINGS_POST_COOLDOWN_DAYS', 1)
+            if _avoid_days > 0 or _cooldown_days > 0:
+                _e_blocked, _e_reason = check_earnings_block(
+                    symbol,
+                    avoid_days=_avoid_days,
+                    post_cooldown_days=_cooldown_days,
+                    today_et=_today_et,
+                )
+                if _e_blocked:
+                    print(f"  [{symbol}] 财报拦截：{_e_reason}，跳过")
+                    continue
+
+            # 盘中（DAY）双向偏离护栏：取盘中现价，防追高(+3%)与防利空接飞刀(-3%)
+            prev_close = float(sig['close'])
+            ref_price = prev_close
+            intraday_limit_price = None
+            intraday_note = ''
+            if tif == 'DAY':
+                gap_up   = getattr(config, 'INTRADAY_MAX_GAP_UP', 0.03)
+                gap_down = getattr(config, 'INTRADAY_MAX_GAP_DOWN', -0.03)
+                lmt_buf  = getattr(config, 'INTRADAY_LIMIT_BUFFER', 0.004)
+                live_price, price_src = _fetch_live_price(ib, symbol)
+                if live_price is None or live_price <= 0:
+                    print(f"  [{symbol}] 无法获取盘中实时价（{price_src}），拒绝盲目下单，跳过")
+                    continue
+                gap = (live_price - prev_close) / prev_close
+                if gap > gap_up:
+                    print(f"  [{symbol}] 盘中现价 ${live_price:.2f}（{price_src}）较昨收 ${prev_close:.2f} "
+                          f"涨 {gap:+.2%} > 上限 {gap_up:+.1%}，不追高，跳过")
+                    continue
+                if gap < gap_down:
+                    print(f"  [{symbol}] 盘中现价 ${live_price:.2f}（{price_src}）较昨收 ${prev_close:.2f} "
+                          f"跌 {gap:+.2%} < 下限 {gap_down:+.1%}，防突发利空接飞刀，跳过")
+                    continue
+                ref_price = live_price
+                ceiling = round(prev_close * (1 + gap_up), 2)
+                intraday_limit_price = round(min(live_price * (1 + lmt_buf), ceiling), 2)
+                intraday_note = f"  现价 ${live_price:.2f}({price_src}, {gap:+.2%})  上限 ${ceiling:.2f}"
+
             # 波动率仓位：每仓风险 = TARGET_RISK_PER_POS × 净值，止损距离 = ATR_STOP_MULTIPLIER × ATR14
             atr14 = signals.get('_atr', {}).get(symbol)
             if atr14 is not None and atr14 > 0:
                 target_risk_dollars = net_liq * config.TARGET_RISK_PER_POS
                 stop_distance = config.ATR_STOP_MULTIPLIER * atr14
                 qty_by_risk = int(target_risk_dollars / stop_distance)
-                qty_by_pct  = int(net_liq * POSITION_PCT / sig['close'])
+                qty_by_pct  = int(net_liq * POSITION_PCT / ref_price)
                 qty = min(qty_by_risk, qty_by_pct) if qty_by_risk > 0 else qty_by_pct
                 sizing_note = (f"风险法 ${target_risk_dollars:,.0f}÷ATR止损${stop_distance:.2f}={qty_by_risk}股"
                                f"  上限{POSITION_PCT:.0%}={qty_by_pct}股  → {qty}股")
             else:
-                qty = int(budget_per_pos / sig['close'])
-                sizing_note = f"固定比例 ${budget_per_pos:,.0f}÷${sig['close']:.2f}={qty}股"
+                qty = int(budget_per_pos / ref_price)
+                sizing_note = f"固定比例 ${budget_per_pos:,.0f}÷${ref_price:.2f}={qty}股"
             if qty <= 0:
-                print(f"  [{symbol}] 单价 ${sig['close']:.2f} 超出预算，跳过")
+                print(f"  [{symbol}] 单价 ${ref_price:.2f} 超出预算，跳过")
                 continue
-            cost = qty * sig['close']
-            # OPG 时改用限价单，防止开盘跳空过高追入
+            # OPG 时用昨收+滑点限价单；盘中 DAY 统一走双向护栏 + DAY 限价单（淘汰裸市价买单）
             if tif == 'OPG':
-                limit_price = round(sig['close'] * (1 + MAX_ENTRY_SLIPPAGE), 2)
+                limit_price = round(prev_close * (1 + MAX_ENTRY_SLIPPAGE), 2)
                 ind_display = sig.get('industry') or sec
-                ai_tag = '  ⭐AI优先' if sig.get('ai_priority') else ''
-                print(f"  [{symbol}]  RS={sig['rs_score']:+.3f}  量比={sig['vol_ratio']:.1f}x  行业={ind_display}{ai_tag}")
+                print(f"  [{symbol}]  RS={sig['rs_score']:+.3f}  量比={sig['vol_ratio']:.1f}x  行业={ind_display}")
                 print(f"    {sizing_note}  限价 ${limit_price:.2f}  预计成本 ${qty*limit_price:,.0f}")
                 if not dry_run:
                     _cancel_existing(symbol, 'BUY')
@@ -874,18 +963,17 @@ def _execute_inner(signals: dict, dry_run: bool, db, conn, ib, exits_only: bool 
                     print(f"  → [dry-run] 将下限价 OPG 单 ${limit_price:.2f}")
             else:
                 ind_display = sig.get('industry') or sec
-                ai_tag = '  ⭐AI优先' if sig.get('ai_priority') else ''
-                print(f"  [{symbol}]  RS={sig['rs_score']:+.3f}  量比={sig['vol_ratio']:.1f}x  行业={ind_display}{ai_tag}")
-                print(f"    {sizing_note}  拟成本 ${cost:,.0f}")
+                print(f"  [{symbol}]  RS={sig['rs_score']:+.3f}  量比={sig['vol_ratio']:.1f}x  行业={ind_display}")
+                print(f"    {sizing_note}{intraday_note}  限价 ${intraday_limit_price:.2f}  预计成本 ${qty*intraday_limit_price:,.0f}")
                 if not dry_run:
                     _cancel_existing(symbol, 'BUY')
-                    trade = trader.market_buy(symbol, qty, tif=tif)
+                    trade = trader.limit_buy(symbol, qty, price=intraday_limit_price, tif='DAY')
                     if trade is None:
-                        print(f"  → [ERROR] {symbol} 买入单提交失败，请手动处理！")
+                        print(f"  → [ERROR] {symbol} 早盘限价买单提交失败，请手动处理！")
                     else:
-                        print(f"  → 已下单 [{tif_label}]")
+                        print(f"  → 已下早盘 DAY 限价买单 @ ${intraday_limit_price:.2f}（超时未成交由 10:45 ET 自动撤单）")
                 else:
-                    print(f"  → [dry-run] 将下 {tif_label}")
+                    print(f"  → [dry-run] 将下早盘 DAY 限价买单 @ ${intraday_limit_price:.2f}")
             # 占用一个全局槽 + 按池规则占用行业/池配额(AI 池豁免行业计数)
             alloc.commit(sig)
 
@@ -900,6 +988,10 @@ def main():
     parser.add_argument('--dry-run',  action='store_true', help='只显示信号，不下单')
     parser.add_argument('--exits-only', action='store_true',
                         help='只执行止损/卖出出场（不买入）。开盘后(9:35 ET)运行以 DAY 单可即时成交，替代不成交的盘前 OPG 出场')
+    parser.add_argument('--entries-only', action='store_true',
+                        help='只执行买入/补仓，不重复检查或提交出场单；仅允许与 --run 一起使用')
+    parser.add_argument('--refresh-exits', action='store_true',
+                        help='与 --dry-run 搭配使用：盘前刷新待确认出场(pending_exits)与持仓财报提示，绝不提交任何 IB 订单')
     parser.add_argument('--held',     nargs='+', default=[], help='当前持仓（用于卖出报警）')
     parser.add_argument('--extra',    nargs='+', default=[], help='追加股票（如 SNDK TSM）')
     parser.add_argument('--min-cap',  type=float, default=config.MIN_CAP_B,
@@ -908,17 +1000,23 @@ def main():
                         help=f'最大市值（十亿USD），默认 {config.MAX_CAP_B}B')
     parser.add_argument('--deny-industry', nargs='+', default=config.DENY_INDUSTRIES,
                         help='拒绝行业关键词（模糊匹配）')
-    parser.add_argument('--universe', default='ai',
-                        help='股票池：ai(默认，data/ai_universe.json) / sp500+ndx / sp500 / nasdaq100')
+    parser.add_argument('--universe', default='sp500+ndx',
+                        help='股票池：sp500+ndx(默认) / sp500 / nasdaq100')
     args = parser.parse_args()
+
+    if args.exits_only and args.entries_only:
+        parser.error('--exits-only 与 --entries-only 不能同时使用')
+    if args.entries_only and not args.run:
+        parser.error('--entries-only 必须与 --run 一起使用')
+    if args.refresh_exits and args.entries_only:
+        parser.error('--refresh-exits 与 --entries-only 不能同时使用')
 
     dry_run         = not args.run
 
     # 休市日闸门：休市日下的 DAY/OPG 单会被 IB 顺延到下一交易日开盘成交，
     # 绕过当天所有人工决策（2026-07-03 独立日补休 MU/SNDK 误卖事故）。
     # 真实下单一律拒绝；dry-run 放行（预览信号无害）。
-    from core.market_calendar import is_us_trading_day
-    _et_today = datetime.now(ZoneInfo('America/New_York')).date()
+    _et_today = et_today()
     if not is_us_trading_day(_et_today):
         if not dry_run:
             print(f"\n⛔ 美东 {_et_today} 为休市日（周末/假日），拒绝真实下单。"
@@ -931,8 +1029,12 @@ def main():
     deny_industries = args.deny_industry or []
     now_bj          = datetime.now().strftime('%Y-%m-%d %H:%M')
     mode            = "dry-run（不下单）" if dry_run else "正式执行（将下单）"
-    if args.exits_only:
+    if args.entries_only:
+        mode += " · 仅入场/补仓"
+    elif args.exits_only:
         mode += " · 仅出场"
+    elif dry_run and args.refresh_exits:
+        mode += " · 刷新待确认出场"
 
     print(f"\n{'='*54}")
     print(f"  RS 动量自动交易  [{mode}]")
@@ -951,8 +1053,8 @@ def main():
     print(f"{'='*54}\n")
 
     if dry_run:
-        print("提示：盘前扫描（北京时间晚8点）用此模式预览信号")
-        print("      开盘后执行用 --run（北京时间晚10:40）\n")
+        print("提示：盘前预览（美东 08:45）使用 --dry-run --refresh-exits 刷新待确认出场")
+        print("      早盘执行（美东 10:05 出场 / 10:15 入场）使用 --run --exits-only / --entries-only\n")
 
     print("第一步：扫描信号（基于昨日收盘数据）")
     signals = scan_signals(
@@ -961,14 +1063,20 @@ def main():
         deny_industries=deny_industries,
     )
 
-    # 信号存库（审计用，dry-run 也存）
+    # 信号存库（审计用，dry-run 也存；统一按美东日期）
     _db = Database()
     _db.connect()
-    _db.save_signals(date.today(), signals)
+    _db.save_signals(_et_today, signals)
     _db.close()
 
     print("\n第二步：执行交易")
-    execute(signals, dry_run=dry_run, exits_only=args.exits_only)
+    execute(
+        signals,
+        dry_run=dry_run,
+        exits_only=args.exits_only,
+        entries_only=args.entries_only,
+        refresh_exits=args.refresh_exits,
+    )
 
     # 发送信号通知（若已配置 NOTIFY_EMAIL_TO）
     try:

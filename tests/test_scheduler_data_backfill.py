@@ -102,6 +102,38 @@ class USDataStoreBackfillTests(unittest.TestCase):
             self.assertEqual([d.strftime('%Y-%m-%d') for d in aapl.index], spy_dates)
             self.assertEqual([d.strftime('%Y-%m-%d') for d in msft.index], spy_dates)
 
+    def test_update_respects_max_symbols_and_skip_stale_days(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DataStore(tmp)
+            # A_RECENT 仅落后 1 天（10-22），B_OLDER 落后 3 天（10-20），C_STALE 落后超过 30 天（08-01），D_MISSING 无文件
+            _ohlcv(['2026-10-21', '2026-10-22'], 100.0).to_parquet(store.stocks_dir / 'A_RECENT.parquet')
+            _ohlcv(['2026-10-19', '2026-10-20'], 100.0).to_parquet(store.stocks_dir / 'B_OLDER.parquet')
+            _ohlcv(['2026-07-31', '2026-08-01'], 100.0).to_parquet(store.stocks_dir / 'C_STALE.parquet')
+
+            called_syms: list[str] = []
+
+            def fake_download(syms, start, end, **kw):
+                called_syms.extend(syms)
+                full = _ohlcv(['2026-10-19', '2026-10-20', '2026-10-21', '2026-10-22', '2026-10-23'], 100.0)
+                if len(syms) == 1:
+                    return full.rename(columns=str.title)
+                return pd.concat({s: full.rename(columns=str.title) for s in syms}, axis=1)
+
+            with patch.object(store, '_last_trading_day', return_value=date(2026, 10, 23)), \
+                 patch('core.data_store.yf.download', side_effect=fake_download):
+                store.update(
+                    ['C_STALE', 'D_MISSING', 'B_OLDER', 'A_RECENT'],
+                    start='2026-10-01',
+                    end=None,
+                    max_symbols=2,
+                    skip_stale_days=30,
+                )
+
+            # C_STALE 落后超 30 天被跳过；剩余 3 只中按最近活跃度优先取 A_RECENT 与 B_OLDER（最多 2 只）
+            self.assertEqual(set(called_syms), {'A_RECENT', 'B_OLDER'})
+            self.assertNotIn('C_STALE', called_syms)
+            self.assertNotIn('D_MISSING', called_syms)
+
 
 class CNDataStoreBackfillTests(unittest.TestCase):
     def test_cn_clips_intraday_bar_and_fills_internal_gap(self):
@@ -323,7 +355,14 @@ class SchedulerServiceReliabilityTests(unittest.TestCase):
                 'data_update',
                 '历史数据更新',
                 f'{scheduler_svc.PYTHON} -m core.data_store --universe sp500',
-                '0 7 * * 2-6',
+                '15 6 * * 2-6',
+                True,
+            )
+            db.upsert_task(
+                'risk_snapshot',
+                '风险快照预热（温度计 + 美股杠杆压力）',
+                f'{scheduler_svc.PYTHON} -m web.services.risk_svc --refresh',
+                '25 6 * * 2-6',
                 True,
             )
             db.upsert_task(
@@ -337,7 +376,7 @@ class SchedulerServiceReliabilityTests(unittest.TestCase):
                 'paper_trader',
                 '本地模拟盘（收盘后自动调仓）',
                 f'{scheduler_svc.PYTHON} -m web.services.paper_portfolio_svc --step',
-                '15 6 * * 2-6',
+                '30 6 * * 2-6',
                 True,
             )
             db.upsert_task('ib_morning_entries', 'IB 早盘买入', 'echo ib', '15 10 * * 1-5', False)
@@ -353,23 +392,43 @@ class SchedulerServiceReliabilityTests(unittest.TestCase):
                 self.assertNotIn(dep, tasks)
             self.assertIn('my_custom', tasks)
 
-            # 6 个核心预设任务齐全且命令/cron 升级正确、enabled 保持
+            # 8 个核心预设任务齐全且命令/cron 升级正确、enabled 保持
             self.assertEqual(
                 set(tasks.keys()) - {'my_custom'},
-                {'data_update', 'risk_snapshot', 'cn_data_update', 'data_health_check', 'paper_trader', 'log_cleanup'},
+                {
+                    'data_update',
+                    'risk_snapshot',
+                    'russell2000_data_update',
+                    'cn_data_update',
+                    'cn_paper_trader',
+                    'data_health_check',
+                    'paper_trader',
+                    'log_cleanup',
+                },
             )
             self.assertIn('--universe sp500+ndx', tasks['data_update'][2])
             self.assertIn('--include-key-etfs', tasks['data_update'][2])
             self.assertIn('--check-gaps', tasks['data_update'][2])
-            self.assertEqual(tasks['data_update'][3], '15 6 * * 2-6')
+            self.assertEqual(tasks['data_update'][3], '0 7 * * 2-6')
             self.assertEqual(bool(tasks['data_update'][4]), True)
+
+            self.assertEqual(tasks['risk_snapshot'][3], '10 7 * * 2-6')
+            self.assertEqual(bool(tasks['risk_snapshot'][4]), True)
+
+            self.assertIn('--universe russell2000', tasks['russell2000_data_update'][2])
+            self.assertIn('--max-symbols 220', tasks['russell2000_data_update'][2])
+            self.assertEqual(tasks['russell2000_data_update'][3], '0 8-17 * * 2-6')
 
             self.assertIn('--check-gaps', tasks['cn_data_update'][2])
             self.assertEqual(tasks['cn_data_update'][3], '35 15 * * 1-5')
             self.assertEqual(bool(tasks['cn_data_update'][4]), True)
 
+            self.assertIn('cn_paper_portfolio_svc --step --no-update', tasks['cn_paper_trader'][2])
+            self.assertEqual(tasks['cn_paper_trader'][3], '50 15 * * 1-5')
+            self.assertEqual(bool(tasks['cn_paper_trader'][4]), True)
+
             self.assertIn('--no-update', tasks['paper_trader'][2])
-            self.assertEqual(tasks['paper_trader'][3], '30 6 * * 2-6')
+            self.assertEqual(tasks['paper_trader'][3], '15 7 * * 2-6')
             self.assertEqual(bool(tasks['paper_trader'][4]), True)
 
     def test_run_now_dedup_and_cancel_process(self):

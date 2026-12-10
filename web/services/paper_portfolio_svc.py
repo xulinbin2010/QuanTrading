@@ -38,6 +38,14 @@ from tests.backtest_rs import calc_commission
 _logger = logging.getLogger(__name__)
 _STEP_LOCK = threading.Lock()
 _RUN_STATE: dict[str, Any] = {'running': False, 'last_error': None}
+_PREVIEW_LOCK = threading.Lock()
+_PREVIEW_CACHE: dict[tuple, list[dict]] = {}
+
+
+def invalidate_preview_cache() -> None:
+    """清理下日候选信号预览缓存（数据补齐/推进/重置后调用）。"""
+    with _PREVIEW_LOCK:
+        _PREVIEW_CACHE.clear()
 
 VALID_STRATEGIES = ('rs_momentum',)
 VALID_POOL_MODES = ('strict',)
@@ -92,7 +100,8 @@ def _prepare_rs_context(
     auto_update: bool,
 ) -> dict[str, Any]:
     """预加载行情与逐日信号，供 RS 模拟盘步进与信号预览共用（统一客观严格单路）。"""
-    tickers = get_tickers(universe)
+    local_only = not auto_update
+    tickers = get_tickers(universe, local_only=local_only)
     all_syms = list(dict.fromkeys(tickers + list(held_symbols) + ['SPY', '^VIX']))
 
     dl_start = (pd.Timestamp(start_date) - timedelta(days=400)).strftime('%Y-%m-%d')
@@ -148,7 +157,7 @@ def _prepare_rs_context(
     spy_rolling_ret = spy_close.pct_change(periods=config.SPY_BRAKE_PERIOD)
 
     info_syms = list(stock_data.keys())
-    info_map = get_stock_info(info_syms) if info_syms else {}
+    info_map = get_stock_info(info_syms, local_only=local_only) if info_syms else {}
     sector_map = {s: (info_map.get(s, {}).get('sector') or 'Unknown') for s in stock_data}
     industry_map = {s: info_map.get(s, {}).get('industry') for s in stock_data}
     allowed_map = {s: _is_symbol_allowed(s, info_map) for s in stock_data}
@@ -536,6 +545,7 @@ def step_to_latest(auto_update: bool = True, db_path: str | None = None) -> dict
     finally:
         _RUN_STATE['running'] = False
         _STEP_LOCK.release()
+        invalidate_preview_cache()
 
 
 def reset_portfolio(
@@ -585,6 +595,7 @@ def reset_portfolio(
         db.close()
         _RUN_STATE['running'] = False
         _STEP_LOCK.release()
+        invalidate_preview_cache()
 
 
 def _estimate_stop_info(pos: dict, cur_price: float, strategy: str) -> tuple[float | None, float | None, str]:
@@ -623,9 +634,24 @@ def _estimate_stop_info(pos: dict, cur_price: float, strategy: str) -> tuple[flo
 
 
 def _compute_next_signals_preview(account: dict, positions: list[dict]) -> list[dict]:
-    """基于本地最新收盘价计算下一交易日候选信号预览（不触发联网拉取）。"""
+    """基于本地最新收盘价计算下一交易日候选信号预览（纯本地零网络 + 内存缓存）。"""
     try:
-        held_syms = [p['symbol'] for p in positions]
+        store = DataStore()
+        spy_last = store._peek_last_date(store.stocks_dir / 'SPY.parquet')
+        held_syms = sorted(p['symbol'] for p in positions)
+        cache_key = (
+            account.get('universe'),
+            account.get('pool_mode'),
+            account.get('strategy'),
+            spy_last.isoformat() if spy_last else None,
+            account.get('last_run_date'),
+            tuple(held_syms),
+        )
+        with _PREVIEW_LOCK:
+            cached = _PREVIEW_CACHE.get(cache_key)
+        if cached is not None:
+            return [dict(item) for item in cached]
+
         ctx = _prepare_rs_context(
             universe=account['universe'],
             pool_mode=account['pool_mode'],
@@ -637,7 +663,7 @@ def _compute_next_signals_preview(account: dict, positions: list[dict]) -> list[
         eff_max_pos, _, _ = _mss_regime_params(ctx, eval_d)
         pos_map = {p['symbol']: p for p in positions}
         cands = _pick_rs_buy_candidates(eval_d, pos_map, set(), ctx, eff_max_pos)
-        return [
+        result = [
             {
                 'symbol': c['symbol'],
                 'score': round(float(c['rs_score']), 4),
@@ -649,6 +675,10 @@ def _compute_next_signals_preview(account: dict, positions: list[dict]) -> list[
             }
             for c in cands[:8]
         ]
+        with _PREVIEW_LOCK:
+            _PREVIEW_CACHE.clear()
+            _PREVIEW_CACHE[cache_key] = result
+        return [dict(item) for item in result]
     except Exception as e:
         _logger.debug(f'[PaperPortfolio] 预览信号生成跳过：{e}')
         return []

@@ -493,3 +493,169 @@ export const getCnBacktestResult = (task_id: string) =>
   api.get(`/cn/backtest/result/${task_id}`).then(r => r.data)
 export const getCnBacktestHistory = (limit = 30) =>
   api.get('/cn/backtest/history', { params: { limit } }).then(r => r.data as { items: any[] })
+
+// ── A 股本地模拟盘（当前持仓） ─────────────────────────────────
+
+export interface CNPaperAccount {
+  id: number
+  board: CNBoardKey
+  board_name: string
+  benchmark: string
+  benchmark_name: string
+  strategy: 'cn_rs_momentum' | 'cn_rotation'
+  strategy_label: string
+  initial_cash: number
+  cash: number
+  max_positions: number
+  position_pct: number
+  rebalance_days: number
+  rotation_top_n: number
+  regime_enabled: number | boolean
+  force_flat_in_bear: number | boolean
+  min_buy_shares: number
+  limit_pct: number
+  universe_count: number
+  start_date: string
+  last_run_date: string | null
+  latest_market_date: string
+  needs_step: boolean
+  net_liquidation: number
+  market_value: number
+  position_ratio: number
+  total_pnl: number
+  total_return: number
+  bench_return: number
+  excess_return: number
+  unrealized_pnl: number
+  realized_pnl: number
+  total_commission: number
+  total_trades: number
+  win_rate: number
+  max_drawdown: number
+  positions_count: number
+}
+
+export interface CNPaperPosition {
+  symbol: string
+  name: string
+  shares: number
+  avg_cost: number
+  current_price: number
+  market_value: number
+  weight: number
+  unrealized_pnl: number
+  return_pct: number
+  entry_date: string
+  days_held: number
+  peak_price: number
+  stop_price: number
+  stop_label: string
+  dist_to_stop: number
+  t1_sellable: boolean
+  suspended: boolean
+  pending_exit_reason: string | null
+}
+
+export interface CNPaperPreviewSell {
+  symbol: string
+  name: string
+  shares: number
+  current_price: number
+  return_pct: number
+  reason: string
+  deferred: boolean
+}
+
+export interface CNPaperPreviewBuy {
+  symbol: string
+  name: string
+  close: number
+  score: number
+  score_label: string
+  vol_ratio: number | null
+  reason: string
+  est_shares: number
+  min_lot_cost: number
+  affordable: boolean
+}
+
+export interface CNPaperSummaryResponse {
+  account: CNPaperAccount
+  regime: {
+    available: boolean
+    as_of?: string
+    bench_name?: string
+    bench_close?: number
+    bench_ret_20d?: number
+    breadth_pct?: number
+    brake?: boolean
+    score?: number
+    state?: 'bull' | 'neutral' | 'bear'
+    label?: string
+  }
+  positions: CNPaperPosition[]
+  next_day_preview?: {
+    signal_date: string
+    allow_new: boolean
+    eff_max_pos: number
+    slots_available: number
+    block_reason: string | null
+    sells: CNPaperPreviewSell[]
+    buys: CNPaperPreviewBuy[]
+  } | null
+  freshness?: CNFreshness | null
+  run_status?: { running: boolean; last_error: string | null }
+}
+
+export interface CNPaperEquityPoint {
+  date: string
+  net_liquidation: number
+  cash: number
+  market_value: number
+  return_pct: number
+  bench_return_pct: number
+  bench_close: number | null
+  regime_state: string | null
+  positions_count: number
+}
+
+export interface CNPaperTrade {
+  id: number
+  trade_date: string
+  symbol: string
+  name: string
+  action: 'BUY' | 'SELL'
+  shares: number
+  price: number
+  commission: number
+  pnl: number | null
+  ret: number | null
+  reason: string | null
+  created_at: string
+}
+
+export const getCnPaperSummary = (includePreview = true) =>
+  api.get<CNPaperSummaryResponse>('/cn/paper/summary', { params: { include_preview: includePreview } }).then(r => r.data)
+
+export const getCnPaperEquity = (limit = 500) =>
+  api.get<CNPaperEquityPoint[]>('/cn/paper/equity', { params: { limit } }).then(r => r.data)
+
+export const getCnPaperTrades = (symbol?: string, limit = 200) =>
+  api.get<CNPaperTrade[]>('/cn/paper/trades', { params: { ...(symbol ? { symbol } : {}), limit } }).then(r => r.data)
+
+export const stepCnPaperPortfolio = () =>
+  api.post('/cn/paper/step', {}, { timeout: 300_000 }).then(r => r.data)
+
+export const resetCnPaperPortfolio = (body: {
+  board?: CNBoardKey
+  strategy?: 'cn_rs_momentum' | 'cn_rotation'
+  initial_cash?: number
+  max_positions?: number
+  position_pct?: number
+  rebalance_days?: number
+  rotation_top_n?: number
+  regime_enabled?: boolean
+  force_flat_in_bear?: boolean
+  start_date?: string
+  auto_backfill?: boolean
+}) => api.post('/cn/paper/reset', body, { timeout: 300_000 }).then(r => r.data)

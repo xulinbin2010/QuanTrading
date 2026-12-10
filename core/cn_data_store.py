@@ -112,7 +112,9 @@ def standardize_ohlcv_df(df: pd.DataFrame) -> pd.DataFrame:
     req = [c for c in ['open', 'high', 'low', 'close', 'volume'] if c in out.columns]
     if len(req) < 5:
         return pd.DataFrame(columns=['open', 'high', 'low', 'close', 'volume'])
-    return out.dropna(subset=['open', 'high', 'low', 'close', 'volume'])
+    out = out.dropna(subset=['open', 'high', 'low', 'close', 'volume'])
+    valid_px = (out['open'] > 0) & (out['high'] > 0) & (out['low'] > 0) & (out['close'] > 0) & (out['volume'] >= 0)
+    return out[valid_px]
 
 
 def _normalize_hist_em(df: pd.DataFrame) -> pd.DataFrame:
@@ -702,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
                         help='同时检查并向前补齐早于本地首日的历史')
     parser.add_argument('--refresh-constituents', action='store_true',
                         help='先联网刷新板块成分股清单（默认优先用本地缓存，缺失时自动联网）')
+    parser.add_argument('--include-stale', action='store_true',
+                        help='强制连同本地落后超 30 天的标的也一起回补（默认仅在单板块大面积断档>15%%时自动回补）')
     args = parser.parse_args(argv)
 
     from core.cn_universe import get_cn_tickers
@@ -731,8 +735,8 @@ def main(argv: list[str] | None = None) -> int:
         # 预筛需要补齐的标的：本地缺失 / 尾部落后(30天内) / 未验证的新中间空洞 / 显式 full-history
         known_gaps = store._load_known_gaps() if args.check_gaps else {}
         need_codes: list[str] = []
+        long_stale_codes: list[str] = []
         gap_codes = 0
-        long_stale_skipped = 0
         for code in tickers:
             last_d = store.peek_last_date(code)
             if last_d is None or args.full_history:
@@ -740,8 +744,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             gap_days = (target_day - last_d).days
             if gap_days > 30:
-                # 长期停牌/退市股（>30天）跳过日常增量重拉，避免每次无意义请求
-                long_stale_skipped += 1
+                long_stale_codes.append(code)
                 continue
             if last_d < target_day:
                 need_codes.append(code)
@@ -751,6 +754,16 @@ def main(argv: list[str] | None = None) -> int:
                 if store._find_internal_gap_start(local_df, bench_dates, ignore_dates=known_gaps.get(code)) is not None:
                     need_codes.append(code)
                     gap_codes += 1
+
+        # 若显式指定 --include-stale，或某板块超 15% 标的落后 >30 天（典型停服/大面积断档而非个别停牌），自动回补
+        mass_stale = len(tickers) > 0 and (len(long_stale_codes) / len(tickers)) > 0.15
+        if long_stale_codes and (args.include_stale or mass_stale):
+            reason = '显式 --include-stale' if args.include_stale else f'落后超30天占比达 {len(long_stale_codes)}/{len(tickers)}（疑似大面积断档）'
+            print(f'  [自动回补] {reason}，纳入 {len(long_stale_codes)} 只过期标的同步更新', flush=True)
+            need_codes.extend(long_stale_codes)
+            long_stale_skipped = 0
+        else:
+            long_stale_skipped = len(long_stale_codes)
 
         if not need_codes:
             stale_note = f'（跳过长期停牌/退市 {long_stale_skipped} 只）' if long_stale_skipped else ''

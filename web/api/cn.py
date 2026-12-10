@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from core.cn_universe import list_all_boards_summary
-from web.services import cn_backtest_svc, cn_scan_svc, cn_sync_svc
+from web.services import cn_backtest_svc, cn_paper_portfolio_svc, cn_scan_svc, cn_sync_svc
 
 router = APIRouter(prefix='/api/cn', tags=['cn-quant'])
 
@@ -147,3 +147,88 @@ def backtest_result(task_id: str):
 @router.get('/backtest/history')
 def backtest_history(limit: int = Query(30, ge=1, le=100)):
     return {'items': cn_backtest_svc.get_cn_backtest_history(limit=limit)}
+
+
+# ── A 股本地模拟盘（当前持仓） ─────────────────────────────────
+
+class CNPaperResetRequest(BaseModel):
+    board: str = 'main'
+    strategy: str = 'cn_rs_momentum'
+    initial_cash: float = 50000.0
+    max_positions: int = 4
+    position_pct: float = 0.25
+    rebalance_days: int = 10
+    rotation_top_n: Optional[int] = None
+    regime_enabled: bool = True
+    force_flat_in_bear: bool = False
+    start_date: Optional[str] = None
+    auto_backfill: bool = True
+
+
+@router.get('/paper/summary')
+def cn_paper_summary(include_preview: bool = Query(True)):
+    try:
+        return cn_paper_portfolio_svc.get_summary(include_preview=include_preview)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get('/paper/status')
+def cn_paper_status():
+    return cn_paper_portfolio_svc.get_run_status()
+
+
+@router.get('/paper/equity')
+def cn_paper_equity(limit: int = Query(500, ge=1, le=5000)):
+    try:
+        return cn_paper_portfolio_svc.get_equity_curve(limit=limit)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get('/paper/trades')
+def cn_paper_trades(symbol: Optional[str] = Query(None), limit: int = Query(200, ge=1, le=1000)):
+    try:
+        return cn_paper_portfolio_svc.get_trades(symbol=symbol, limit=limit)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post('/paper/step')
+def cn_paper_step():
+    try:
+        step_res = cn_paper_portfolio_svc.step_to_latest(auto_update=False)
+        return {'step': step_res, 'summary': cn_paper_portfolio_svc.get_summary(include_preview=True)}
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post('/paper/reset')
+def cn_paper_reset(req: CNPaperResetRequest):
+    try:
+        res = cn_paper_portfolio_svc.reset_portfolio(
+            board=req.board,
+            strategy=req.strategy,
+            initial_cash=req.initial_cash,
+            max_positions=req.max_positions,
+            position_pct=req.position_pct,
+            rebalance_days=req.rebalance_days,
+            rotation_top_n=req.rotation_top_n,
+            regime_enabled=req.regime_enabled,
+            force_flat_in_bear=req.force_flat_in_bear,
+            start_date=req.start_date,
+            auto_backfill=req.auto_backfill,
+        )
+        return {**res, 'summary': cn_paper_portfolio_svc.get_summary(include_preview=True)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))

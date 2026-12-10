@@ -89,13 +89,20 @@ def scan_cn_board(board: str = 'main', top: int = 0, force: bool = False) -> dic
     names = get_cn_names(tickers, local_only=True)
     price_map = store.get(tickers, start=start_str, min_rows=65, auto_update=False)
 
-    # 严格隔离当前板块 + 剔除 ST
+    # 严格隔离当前板块 + 剔除 ST + 过滤停牌/断档过期数据（末日落后基准超 10 日历日不参与当日信号与宽度）
+    bench_close = bench_df['close'].astype(float)
+    eval_date = bench_close.index[-1]
+    stale_cutoff = eval_date - pd.Timedelta(days=10)
     stock_data = {
         c: df for c, df in price_map.items()
-        if classify_cn_board(c) == board and is_cn_tradable_code(c, names.get(c))
+        if (
+            classify_cn_board(c) == board
+            and is_cn_tradable_code(c, names.get(c))
+            and not df.empty
+            and df.index[-1] >= stale_cutoff
+        )
     }
 
-    bench_close = bench_df['close'].astype(float)
     close_cols = {c: df['close'] for c, df in stock_data.items() if len(df) >= 60}
     if close_cols:
         mat = pd.DataFrame(close_cols).reindex(bench_close.index).ffill()
@@ -118,7 +125,6 @@ def scan_cn_board(board: str = 'main', top: int = 0, force: bool = False) -> dic
     strat.set_benchmark(bench_close)
 
     # 轮动评分（取最新共同截面日）
-    eval_date = bench_close.index[-1]
     rot_list = compute_rotation_scores(
         stock_data,
         bench_close,

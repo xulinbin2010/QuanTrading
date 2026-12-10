@@ -47,16 +47,36 @@ class IBKRDataStore:
         self.stocks_dir = self.root / 'stocks_ibkr'
         self.stocks_dir.mkdir(parents=True, exist_ok=True)
         self._ib = None
+        self.pacing_tripped = False
+        self._last_error_text = ''
 
     # ── 连接管理 ──────────────────────────────────────────────
 
-    def connect(self, ib=None, host: str = '127.0.0.1', port: int = 4002, client_id: int = 10):
+    def is_connected(self) -> bool:
+        return bool(self._ib is not None and self._ib.isConnected())
+
+    def _on_ib_error(self, req_id, error_code, error_string, contract=None):
+        msg = str(error_string or '')
+        self._last_error_text = f'IB Error {error_code}: {msg}'
+        if error_code == 162 and 'pacing' in msg.lower():
+            self.pacing_tripped = True
+
+    def connect(
+        self,
+        ib=None,
+        host: str = '127.0.0.1',
+        port: int = 4002,
+        client_id: int = 10,
+        timeout: float = 30,
+        readonly: bool = False,
+    ):
         """
         连接 IB Gateway。
 
         可传入已有的 ib_insync.IB 实例，也可由内部自动新建连接。
         client_id 默认 10（避免与主程序的 client_id=1 冲突）。
         """
+        self.pacing_tripped = False
         if ib is not None:
             self._ib = ib
             return
@@ -67,8 +87,9 @@ class IBKRDataStore:
             raise RuntimeError("ib_insync 未安装，请执行：uv sync")
 
         self._ib = IB()
-        self._ib.connect(host, port, clientId=client_id, timeout=30)
-        print(f"  [IBKRDataStore] 已连接 {host}:{port} (clientId={client_id})")
+        self._ib.errorEvent += self._on_ib_error
+        self._ib.connect(host, port, clientId=client_id, timeout=timeout, readonly=readonly)
+        print(f"  [IBKRDataStore] 已连接 {host}:{port} (clientId={client_id}, readonly={readonly})")
 
     def disconnect(self):
         if self._ib and self._ib.isConnected():
@@ -222,6 +243,90 @@ class IBKRDataStore:
         df = df.set_index('date').sort_index()
         return df
 
+    @staticmethod
+    def _build_contract(symbol: str):
+        """将标准美股/指数代码转换为 IBKR Contract（延迟导入 ib_insync）。"""
+        from ib_insync import Index, Stock
+
+        sym = symbol.upper().strip()
+        index_map = {
+            '^VIX': ('VIX', 'CBOE'),
+            '^VIX3M': ('VIX3M', 'CBOE'),
+            '^GSPC': ('SPX', 'CBOE'),
+            '^NDX': ('NDX', 'NASDAQ'),
+            '^RUT': ('RUT', 'RUSSELL'),
+        }
+        if sym in index_map:
+            ib_sym, exchange = index_map[sym]
+            return Index(ib_sym, exchange, 'USD')
+        # IBKR 双类别股以空格表示：BF-B -> BF B, BRK-B -> BRK B
+        ib_sym = sym.replace('-', ' ')
+        return Stock(ib_sym, 'SMART', 'USD')
+
+    @staticmethod
+    def _duration_for_start(start: str, end: str | None = None) -> str:
+        """根据起始日期计算 IBKR durationStr，至少 14 D 以保证充足重叠交易日。"""
+        try:
+            start_d = date.fromisoformat(start)
+            ref_d = date.today()
+            if end:
+                ref_d = max(ref_d, date.fromisoformat(end))
+            cal_days = max(14, (ref_d - start_d).days + 10)
+        except Exception:
+            cal_days = 30
+        if cal_days <= 365:
+            return f'{cal_days} D'
+        years = max(1, min(10, (cal_days + 364) // 365))
+        return f'{years} Y'
+
+    def fetch_range(
+        self,
+        symbol: str,
+        start: str,
+        end: str,
+        what_priority: tuple[str, ...] = ('ADJUSTED_LAST', 'TRADES'),
+    ) -> 'pd.DataFrame | None':
+        """按日期区间从 IBKR 拉取日线 OHLCV（不写盘，供 DataStore 多源级联使用）。"""
+        if not self.is_connected() or self.pacing_tripped:
+            return None
+        try:
+            contract = self._build_contract(symbol)
+            qualified = self._ib.qualifyContracts(contract)
+            if not qualified:
+                return None
+            duration = self._duration_for_start(start, end)
+            start_ts = pd.Timestamp(start)
+            end_ts = pd.Timestamp(end)
+            for what in what_priority:
+                if self.pacing_tripped or not self.is_connected():
+                    return None
+                try:
+                    bars = self._ib.reqHistoricalData(
+                        contract,
+                        endDateTime='',
+                        durationStr=duration,
+                        barSizeSetting=BAR_SIZE,
+                        whatToShow=what,
+                        useRTH=True,
+                        formatDate=1,
+                    )
+                    if not bars:
+                        continue
+                    df = self._bars_to_df(bars)
+                    df = df[(df.index >= start_ts) & (df.index <= end_ts)]
+                    if not df.empty:
+                        return df
+                except Exception as exc:
+                    if 'pacing' in str(exc).lower():
+                        self.pacing_tripped = True
+                        return None
+                    continue
+        except Exception as exc:
+            if 'pacing' in str(exc).lower():
+                self.pacing_tripped = True
+            return None
+        return None
+
     def fetch_df(self, symbol: str) -> 'pd.DataFrame | None':
         """
         从 IBKR 拉取日线数据，返回 DataFrame，不写入本地文件。
@@ -230,11 +335,10 @@ class IBKRDataStore:
         优先 ADJUSTED_LAST（分红+拆股调整，与 yfinance auto_adjust 等价），
         不支持时退回 TRADES（仅拆股调整，无分红调整）。
         """
-        if self._ib is None or not self._ib.isConnected():
+        if not self.is_connected():
             return None
         try:
-            from ib_insync import Stock
-            contract = Stock(symbol, 'SMART', 'USD')
+            contract = self._build_contract(symbol)
             self._ib.qualifyContracts(contract)
             for what, duration in [('ADJUSTED_LAST', '3 Y'), ('TRADES', '5 Y')]:
                 try:

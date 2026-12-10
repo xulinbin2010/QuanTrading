@@ -12,6 +12,7 @@ if ! command -v "${UV_BIN}" >/dev/null 2>&1; then
 fi
 
 PNPM_BIN="${PNPM_BIN:-pnpm}"
+WEB_HOST="${WEB_HOST:-0.0.0.0}"
 DEV_MODE=0
 if [ "${1:-}" = "--dev" ]; then
     DEV_MODE=1
@@ -20,6 +21,18 @@ if [ "${1:-}" = "--dev" ]; then
         exit 1
     fi
 fi
+
+detect_lan_ip() {
+    local ip=""
+    for iface in en0 en1; do
+        ip=$(ipconfig getifaddr "${iface}" 2>/dev/null || true)
+        if [ -n "${ip}" ]; then
+            echo "${ip}"
+            return
+        fi
+    done
+    ifconfig 2>/dev/null | awk '/inet / && $2 != "127.0.0.1" { print $2; exit }'
+}
 
 is_running() {
     kill -0 "$1" 2>/dev/null
@@ -79,14 +92,21 @@ if [ -z "${__WEB_DAEMONIZED:-}" ]; then
     done
 
     if [ "${READY}" -eq 1 ]; then
+        LAN_IP=$(detect_lan_ip)
         echo "服务已后台启动 (wrapper PID: ${DAEMON_PID})，日志：web_session.log"
         if [ "${DEV_MODE}" -eq 1 ]; then
             echo "  前端 UI:  http://localhost:5178  (代理 /api → 3001)"
-            echo "  后端 API: http://127.0.0.1:3001"
+            if [ "${WEB_HOST}" = "0.0.0.0" ] && [ -n "${LAN_IP}" ]; then
+                echo "  局域网:   http://${LAN_IP}:5178"
+            fi
+            echo "  后端 API: http://127.0.0.1:3001 (监听 ${WEB_HOST}:3001)"
         else
-            echo "  地址：http://127.0.0.1:3001"
+            echo "  本机地址：http://127.0.0.1:3001"
+            if [ "${WEB_HOST}" = "0.0.0.0" ] && [ -n "${LAN_IP}" ]; then
+                echo "  局域网：  http://${LAN_IP}:3001"
+            fi
         fi
-        echo "停止：./stop_web.sh（重启直接再次执行 ./start_web.sh）"
+        echo "停止：./stop_web.sh（重启直接再次执行 ./start_web.sh；仅本机可加 WEB_HOST=127.0.0.1）"
         exit 0
     fi
 
@@ -101,10 +121,10 @@ if [ "${1:-}" = "--dev" ]; then
   echo "开发模式启动..."
   echo "  前端 UI:  http://localhost:5178  (代理 /api → 3001)"
   echo ""
-  "${RUNNER[@]}" -m web.server --reload > server.log 2>&1 &
+  "${RUNNER[@]}" -m web.server --host "${WEB_HOST}" --reload > server.log 2>&1 &
   BACKEND_PID=$!
   echo "${BACKEND_PID}" > .web.pid
-  echo "  后端 API: http://127.0.0.1:3001 (PID: ${BACKEND_PID})"
+  echo "  后端 API: http://${WEB_HOST}:3001 (PID: ${BACKEND_PID})"
 
   echo -n "  等待后端就绪..."
   BACKEND_READY=0
@@ -126,12 +146,12 @@ if [ "${1:-}" = "--dev" ]; then
     exit 1
   fi
 
-  cd web/frontend && "${PNPM_BIN}" run dev
+  cd web/frontend && "${PNPM_BIN}" run dev -- --host "${WEB_HOST}"
 else
   echo "生产模式启动..."
-  "${RUNNER[@]}" -m web.server &
+  "${RUNNER[@]}" -m web.server --host "${WEB_HOST}" &
   BACKEND_PID=$!
   echo "${BACKEND_PID}" > .web.pid
-  echo "  地址：http://127.0.0.1:3001 (PID: ${BACKEND_PID})"
+  echo "  地址：http://${WEB_HOST}:3001 (PID: ${BACKEND_PID})"
   wait "${BACKEND_PID}"
 fi

@@ -85,17 +85,19 @@ _SCHED_LOCK_PATH = os.path.join(ROOT, 'data', '.scheduler.lock')
 #   收盘后批处理 / 维护任务 cron 按【北京时间】书写，trigger 用 Asia/Shanghai。
 # 预设任务（全部采用北京时间，按每日执行时间线排列）：
 #   05:00 系统日志与执行记录清理
-#   06:15 美股收盘后行情补齐（SP500+NDX+关键ETF + 空洞检测）
-#   06:25 风险快照预热（风险温度计 + 美股杠杆压力，落盘供「风险监控」秒开）
-#   06:30 本地模拟盘按最新本地行情推进调仓（不重复联网）
+#   07:00 美股收盘后行情补齐（SP500+NDX+关键ETF + 空洞检测，冬令时美东 18:00 避开盘后未定稿窗口）
+#   07:10 风险快照预热（风险温度计 + 美股杠杆压力，落盘供「风险监控」秒开）
+#   07:15 本地模拟盘按最新本地行情推进调仓（不重复联网）
+#   08:00-17:00 罗素2000 分批错峰补齐（非正盘时段每小时 1 次共 10 次，每次最多 220 只防限流）
 #   15:35 A股收盘后三板块行情补齐（主板/创业板/科创板 + 空洞检测）
+#   15:50 A股本地模拟盘按最新本地行情推进调仓（不重复联网）
 #   周六 07:30 美股全库深度健康检查与自动修复
 DEFAULT_TASKS = [
     {
         'task_id':  'data_update',
         'name':     '美股行情补齐（SP500+NDX+关键ETF）',
         'command':  f'{PYTHON} -m core.data_store --universe sp500+ndx --include-key-etfs --check-gaps',
-        'cron_expr': '15 6 * * 2-6',   # 北京 周二至六 06:15（美股收盘后优先补数）
+        'cron_expr': '0 7 * * 2-6',    # 北京 周二至六 07:00（美股收盘后 2~3 小时，避开盘后脏 K 线窗口）
         'enabled':  False,
         'category': 'data',
         'description': '增量补齐 SP500+NDX 及关键宽基指数与行业 ETF 日线 K 线，并对照 SPY 日历修复中间缺失交易日空洞；服务停开多日后手动点击即可一次补全。',
@@ -104,10 +106,19 @@ DEFAULT_TASKS = [
         'task_id':  'risk_snapshot',
         'name':     '风险快照预热（温度计 + 美股杠杆压力）',
         'command':  f'{PYTHON} -m web.services.risk_svc --refresh',
-        'cron_expr': '25 6 * * 2-6',   # 北京 周二至六 06:25（紧随 06:15 美股行情补齐之后）
+        'cron_expr': '10 7 * * 2-6',   # 北京 周二至六 07:10（紧随 07:00 美股行情补齐之后）
         'enabled':  False,
         'category': 'data',
         'description': '预计算风险温度计（VIX 期限结构 / 市场广度 / 龙头 RS）与美股杠杆压力快照并落盘，让「风险监控」页面打开即秒开（FINRA 月度融资数据默认 7 天缓存）。',
+    },
+    {
+        'task_id':  'russell2000_data_update',
+        'name':     '美股行情补齐（罗素2000·分批）',
+        'command':  f'{PYTHON} -m core.data_store --universe russell2000 --max-symbols 220 --skip-stale-days 30',
+        'cron_expr': '0 8-17 * * 2-6', # 北京 周二至六 08:00-17:00 每小时 1 次（非正盘共 10 次）
+        'enabled':  False,
+        'category': 'data',
+        'description': '美股非正盘时段每小时分批补齐罗素 2000（每次最多 220 只活跃股、跳过超 30 天停牌/退市股），10 轮覆盖全池并规避上游限流；补齐后剩余整点自动零网络跳过。',
     },
     {
         'task_id':  'cn_data_update',
@@ -117,6 +128,15 @@ DEFAULT_TASKS = [
         'enabled':  False,
         'category': 'data',
         'description': '按最近已收盘交易日增量同步沪深主板、创业板、科创板及基准指数（HS300/CYB/KC50）前复权日线，自动补齐丢失交易日并记忆历史停牌日。',
+    },
+    {
+        'task_id':  'cn_paper_trader',
+        'name':     'A股模拟盘（收盘后自动调仓）',
+        'command':  f'{PYTHON} -m web.services.cn_paper_portfolio_svc --step --no-update',
+        'cron_expr': '50 15 * * 1-5',  # 北京 周一至五 15:50（紧随 15:35 A股行情补齐之后）
+        'enabled':  True,
+        'category': 'strategy',
+        'description': '复用本地最新 A 股行情推进 A 股模拟盘至最新交易日，严格模拟 T+1、涨跌停、整手与税费，更新持仓、成交与净值快照。',
     },
     {
         'task_id':  'data_health_check',
@@ -131,7 +151,7 @@ DEFAULT_TASKS = [
         'task_id':  'paper_trader',
         'name':     '本地模拟盘（收盘后自动调仓）',
         'command':  f'{PYTHON} -m web.services.paper_portfolio_svc --step --no-update',
-        'cron_expr': '30 6 * * 2-6',   # 北京 周二至六 06:30（紧随 06:15 美股行情补齐之后）
+        'cron_expr': '15 7 * * 2-6',   # 北京 周二至六 07:15（紧随 07:00 美股行情补齐之后）
         'enabled':  False,
         'category': 'strategy',
         'description': '复用本地最新美股行情推进模拟盘至最新交易日，更新持仓、成交与净值快照（不再重复联网拉取）。',
@@ -148,7 +168,7 @@ DEFAULT_TASKS = [
 ]
 
 _DEFAULT_META: dict[str, dict] = {t['task_id']: t for t in DEFAULT_TASKS}
-DATA_TASK_IDS: tuple[str, ...] = ('data_update', 'cn_data_update', 'data_health_check')
+DATA_TASK_IDS: tuple[str, ...] = ('data_update', 'russell2000_data_update', 'cn_data_update', 'data_health_check')
 
 # 旧默认命令参数 → 自动升级到最新默认命令与名称（仅命中未被用户自定义修改过的旧默认参数）
 _LEGACY_DEFAULT_ARGS: dict[str, list[list[str]]] = {
@@ -180,11 +200,15 @@ NY_TASKS: set[str] = set()
 # 历史默认 cron 自动迁移：{task_id: {旧值: 新值}}，按 task_id 限定避免误伤用户自定义 cron
 _MIGRATE: dict[str, dict[str, str]] = {
     'data_update': {
-        '0 23 * * 1-5': '15 6 * * 2-6',
-        '0 7 * * 2-6':  '15 6 * * 2-6',
+        '0 23 * * 1-5': '0 7 * * 2-6',
+        '15 6 * * 2-6': '0 7 * * 2-6',
+    },
+    'risk_snapshot': {
+        '25 6 * * 2-6': '10 7 * * 2-6',
     },
     'paper_trader': {
-        '15 6 * * 2-6': '30 6 * * 2-6',
+        '15 6 * * 2-6': '15 7 * * 2-6',
+        '30 6 * * 2-6': '15 7 * * 2-6',
     },
     'cn_data_update': {
         '40 15 * * 1-5': '35 15 * * 1-5',
@@ -388,10 +412,14 @@ class SchedulerService:
     def _invalidate_web_caches_for_task(self, task_id: str) -> None:
         """子进程执行完数据/扫描类任务后，同步失效 Web 主进程内存缓存，避免页面仍读到旧结果。"""
         try:
-            if task_id in ('data_update', 'data_health_check'):
-                from web.services import factor_svc, risk_svc
+            if task_id in ('data_update', 'russell2000_data_update', 'data_health_check'):
+                from web.services import factor_svc, paper_portfolio_svc, risk_svc
                 factor_svc.invalidate_cache()
                 risk_svc.invalidate_cache()
+                paper_portfolio_svc.invalidate_preview_cache()
+            elif task_id == 'paper_trader':
+                from web.services import paper_portfolio_svc
+                paper_portfolio_svc.invalidate_preview_cache()
             elif task_id == 'risk_snapshot':
                 from web.services import leverage_monitor_svc, risk_svc
                 risk_svc.invalidate_cache()
@@ -401,9 +429,10 @@ class SchedulerService:
                 # market_scan 子进程已将最新结果写入文件缓存，只需清内存缓存让主进程重读
                 with factor_svc._scan_lock:
                     factor_svc._scan_cache.clear()
-            elif task_id == 'cn_data_update':
-                from web.services import cn_scan_svc
+            elif task_id in ('cn_data_update', 'cn_paper_trader'):
+                from web.services import cn_paper_portfolio_svc, cn_scan_svc
                 cn_scan_svc.invalidate_cn_scan_cache()
+                cn_paper_portfolio_svc.invalidate_summary_cache()
         except Exception:
             pass
 

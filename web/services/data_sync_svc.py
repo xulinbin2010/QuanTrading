@@ -178,7 +178,7 @@ def _run_sync_worker(
                 _sync_state['current_batch'] = int(prog.get('current_batch', 0))
                 _sync_state['total_batches'] = int(prog.get('total_batches', 0))
 
-        store = _data_store.DataStore()
+        store = _data_store.DataStore(source_order=('eastmoney', 'tencent', 'yahoo'))
         pre_freshness = store.inspect_freshness(tickers)
         pre_target = pre_freshness.get('target_date')
         pre_spy = pre_freshness.get('spy_date')

@@ -15,7 +15,7 @@ import pandas as pd
 def _pct_change(series: pd.Series, n: int) -> float | None:
     if series is None or len(series) <= n:
         return None
-    cur = float(series.iloc[-1])
+    cur = float(series.iloc[-1])  # noqa: lookahead (调用方已按 eval_date 截断序列)
     prev = float(series.iloc[-1 - n])
     if prev <= 0 or cur <= 0:
         return None
@@ -104,7 +104,7 @@ def compute_rotation_scores(
         rows.append({
             'symbol': code,
             'name': (names or {}).get(code, code),
-            'close': round(float(close.iloc[-1]), 2),
+            'close': round(float(close.iloc[-1]), 2),  # noqa: lookahead (sub 已按 eval_date 截断)
             'daily_ret': round(float(r1 or 0.0), 4),
             'rs_5d': round(float(rs_5d), 4),
             'rs_20d': round(float(rs_20d), 4),

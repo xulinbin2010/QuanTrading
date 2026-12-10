@@ -32,6 +32,9 @@ from pathlib import Path
 CRITICAL = "CRITICAL"
 WARNING  = "WARNING"
 
+# 经人工审计确认无前瞻偏差的行可用 `# noqa: lookahead` 显式豁免
+_NOQA_RE = re.compile(r'#\s*noqa:\s*lookahead\b', re.IGNORECASE)
+
 
 @dataclass
 class Issue:
@@ -77,6 +80,8 @@ def _ast_shift_issues(source: str, rel_path: str) -> list[Issue]:
         lineno = node.lineno
         # 安全取行文本
         code_line = lines[lineno - 1].strip() if lineno <= len(lines) else "<unknown>"
+        if _NOQA_RE.search(code_line):
+            continue
 
         # ── 负数字面量: shift(-N) ──────────────────────────────────
         # AST 中 -N 表示为 UnaryOp(USub, Constant(N))
@@ -223,8 +228,8 @@ def _regex_issues(source: str, rel_path: str) -> list[Issue]:
 
     for lineno, raw_line in enumerate(lines, start=1):
         stripped = raw_line.strip()
-        # 跳过空行
-        if not stripped:
+        # 跳过空行或显式豁免行
+        if not stripped or _NOQA_RE.search(raw_line):
             continue
 
         for rule in _REGEX_RULES:

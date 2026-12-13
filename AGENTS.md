@@ -138,8 +138,8 @@ DB_PATH=data/quantrading.db
 
 | 模块 | URL | 说明 |
 |------|-----|------|
-| 持仓总览（本地模拟盘） | `/` | 独立 SQLite 模拟账本（`paper_*` 表），运行客观严格单路 `rs_momentum` 策略（`sp500+ndx` 等客观指数池），支持基于本地 Parquet 每日推进、持仓/止损监控、净值曲线（对比 SPY）、下日候选信号预览与成交 CSV 导出 |
-| 回测 | `/backtest` | 3 Tab：**策略回测**（含 Walk-Forward 与历史记录）/ **单股回测**（纯现金 1x EMA21 补仓 vs RSMomentum / B&H）/ **股票对比**（多只正股或宽基指数累计收益、回撤与相关性对比） |
+| 策略实验室（多组合模拟盘） | `/` | 统一策略实验室 SQLite 账本（`lab_*` 表），支持美股/A 股多策略模拟组合并行对照（RS 动量 / A 股 RS / 周期轮动）、10% 恐慌子弹与弱市轻仓插件、历史预热与实盘收益隔离、持仓/止损监控、下日信号预览与成交 CSV 导出 |
+| 回测 | `/backtest` | 3 Tab：**策略回测**（支持多美股池、2y/3y/5y 长周期、多层止损/精简 EMA21 出场模式、恐慌子弹插件、内嵌分年度/分季度稳健性表与历史记录管理）/ **单股回测**（纯现金 1x EMA21 补仓 vs RSMomentum / B&H）/ **股票对比**（多只正股或宽基指数累计收益、回撤与相关性对比） |
 | 市场扫描 | `/scanner` | 纯本地美股多池因子扫描（SP500+NDX / SP500 / NDX / Russell2000 / 三池合并），零网络秒开，点击个股弹出共享 K 线与基本面详情 |
 | A股量化 | `/cn` | 2 Tab：**策略回测** / **选股扫描**。沪深主板（±10%、100 股、HS300）、创业板（±20%、100 股、CYB）、科创板（±20%、200 股起步/100 股整数倍、KC50）三板块严格隔离，支持 RS 趋势动量、周期动能轮动与板块大盘温度风控，自动剔除 ST/*ST 与北交所 |
 | 风险监控 | `/risk` | 3 Tab：风险总览 / 市场与组合（VIX 期限结构 + 本地模拟盘持仓相关性）/ 杠杆压力 |
@@ -157,8 +157,9 @@ DB_PATH=data/quantrading.db
 | `log_cleanup` | 清理 3 天前日志、超 3 个自然日执行记录与已下线任务孤儿记录（保护 `trading.log` / `server.log` 与 `running`） | `0 5 * * *` | `uv run --locked --no-dev python -m tools.clean_logs --days 3` |
 | `data_update` | 美股行情补齐（SP500+NDX + 关键指数与行业 ETF + SPY 对照空洞检测） | `15 6 * * 2-6` | `uv run --locked --no-dev python -m core.data_store --universe sp500+ndx --include-key-etfs --check-gaps` |
 | `risk_snapshot` | 风险快照预热（风险温度计 + 美股杠杆压力落盘，FINRA 月度 7 天缓存，「风险监控」页默认纯缓存秒开） | `25 6 * * 2-6` | `uv run --locked --no-dev python -m web.services.risk_svc --refresh` |
-| `paper_trader` | 本地模拟盘收盘后推进（纯本地复用 `06:15` 刚补齐的行情） | `30 6 * * 2-6` | `uv run --locked --no-dev python -m web.services.paper_portfolio_svc --step --no-update` |
+| `paper_trader` | 美股策略实验室所有运行中组合收盘后批量推进（纯本地复用 `06:15` 行情） | `30 6 * * 2-6` | `uv run --locked --no-dev python -m web.services.lab_svc --step --market us --no-update` |
 | `cn_data_update` | A 股三板块行情补齐（主板/创业板/科创板 + 基准指数 + 空洞检测） | `35 15 * * 1-5` | `uv run --locked --no-dev python -m core.cn_data_store --board all --check-gaps` |
+| `cn_paper_trader` | A 股策略实验室所有运行中组合收盘后批量推进（复用 `15:35` 行情） | `50 15 * * 1-5` | `uv run --locked --no-dev python -m web.services.lab_svc --step --market cn --no-update` |
 | `data_health_check` | 美股全库深度健康检查与自动修复（每周巡检） | `30 7 * * 6` | `uv run --locked --no-dev python -m tools.data_health --fix --no-volume` |
 
 ### 关键可靠性设计
@@ -203,6 +204,8 @@ confirm_fills.py           # 可选 CLI：IB 成交确认与对账
 
 # ── 核心基础设施 core/ ────────────────────────────────────
 core/
+  engine/                  # 统一日线组合推进引擎（runner / plugins / market_rules / types）
+  lab_db.py                # SQLite 策略实验室账本：lab_portfolios / lab_positions / lab_trades / lab_snapshots
   data_store.py            # 美股 Parquet 本地存储（yfinance，增量+空洞补齐+盘中截断）
   cn_data_store.py         # A 股 Parquet 本地存储（akshare，前复权+空洞记忆+盘中截断）
   universe.py              # 美股成分股池与基本面信息缓存
@@ -214,16 +217,16 @@ core/
   market_regime.py         # 美股 MSS 市场强度评分
   pool_policy.py           # 客观股票池规范
   database.py              # SQLite：scheduled_tasks / task_runs / config_store / orders
-  paper_db.py              # SQLite 本地模拟盘：paper_account / paper_positions / paper_trades / paper_snapshots
   earnings.py              # 美股财报日期查询与回避
   stock_news.py            # SEC 公告 / 分析师数据 / 新闻
   insider.py               # OpenInsider 内幕买入缓存
-  connection.py / trading.py / account.py / market_data.py / historical_data.py / ibkr_data_store.py  # 仅可选 CLI 使用
+  connection.py / trading.py / account.py / ibkr_data_store.py  # 仅可选 CLI 使用
   logger.py / fmt.py       # 日志与终端格式化
 
 # ── 策略层 strategies/ ────────────────────────────────────
 strategies/
-  base.py / rs_momentum.py / dynamic_factor.py / ema_pullback.py / ma_crossover.py
+  registry.py              # 策略与插件注册中心（StrategyPlugin / EngineBundle）
+  base.py / rs_momentum.py / dynamic_factor.py / ema_pullback.py
   cn_rs_momentum.py / cn_rotation.py
   factors/                 # registry.py + 8 个生产技术因子
 
@@ -238,10 +241,10 @@ tools/
 web/
   server.py                # FastAPI 入口（端口 3001，零 ib_insync）
   models.py                # Pydantic 模型
-  api/                     # paper_portfolio / factors / backtest / single_backtest / comparison / cn / risk / leverage / scheduler / config
-  services/                # 对应业务服务层（scheduler_svc / data_sync_svc / cn_sync_svc / cn_scan_svc / cn_backtest_svc / paper_portfolio_svc / factor_svc / backtest_svc / single_backtest_svc / comparison_svc / risk_svc / leverage_monitor_svc）
+  api/                     # lab / factors / backtest / single_backtest / comparison / cn / risk / leverage / scheduler / config
+  services/                # 对应业务服务层（lab_svc / scheduler_svc / data_sync_svc / cn_sync_svc / cn_scan_svc / cn_backtest_svc / factor_svc / backtest_svc / single_backtest_svc / comparison_svc / risk_svc / leverage_monitor_svc）
   frontend/                # React + TypeScript + Vite + ECharts + Tailwind
-    src/pages/             # Portfolio / BacktestHub / Backtest / SingleBacktest / Comparison / MarketScan / CNQuantHub / CNBacktest / CNScanner / RiskMonitor / LeverageMonitor / Scheduler / Config
+    src/pages/             # StrategyLab / BacktestHub / Backtest / SingleBacktest / Comparison / MarketScan / CNQuantHub / CNBacktest / CNScanner / RiskMonitor / LeverageMonitor / Scheduler / Config
     dist/                  # 生产构建产物（FastAPI 静态托管）
 ```
 

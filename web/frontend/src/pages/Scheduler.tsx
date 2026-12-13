@@ -3,15 +3,25 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   getSchedulerTasks, getTaskRuns, runTaskNow, cancelSchedulerTask,
   upsertSchedulerTask, deleteSchedulerTask, getRunLog, getCronPreview, deleteTaskRun,
-  getSchedulerDataStatus, type CNBoardKey,
+  getSchedulerDataStatus, type CNBoardKey, type LabMarket,
 } from '../api/client'
+import { invalidateLabDomain, invalidateMarketDataDomain, invalidateRiskDomain, queryKeys } from '../api/queryKeys'
 import { PageRuleTip } from '../components/HoverTip'
 
-const SCHEDULER_RULES = [
-  '所有美股与 A 股 K 线增量更新、停服多日补齐与健康修复均已统一收口至本页；市场扫描、A股选股及模拟持仓仅读取本地 Parquet 缓存。',
-  '即使服务关闭多日未触发定时任务，重新打开后点击对应一键补齐即可自动补回所有落后交易日与近一年中间空洞，并自动刷新内存因子缓存。',
-  '盘中手动执行会自动按最近已收盘交易日截断（美股 16:15 ET / A 股 15:05 北京时间），绝不写入未收盘 K 线；执行记录默认保留最近 3 天。',
-]
+function getSchedulerRules(market: LabMarket): string[] {
+  if (market === 'cn') {
+    return [
+      'A 股主板、创业板、科创板 K 线增量更新与停服多日补齐统一收口至本页；选股扫描、策略回测及模拟盘仅读取本地 Parquet 缓存。',
+      '即使服务关闭多日未触发定时任务，重新打开后点击一键补齐即可自动补回所有落后交易日与中间空洞，并自动刷新内存扫描缓存。',
+      '盘中手动执行会自动按最近已收盘交易日截断（A 股 15:05 北京时间），绝不写入未收盘 K 线；执行记录默认保留最近 3 天。',
+    ]
+  }
+  return [
+    '美股核心池与罗素 2000 的 K 线增量更新、停服多日补齐、风险快照预热与健康修复统一收口至本页；市场扫描与模拟盘仅读取本地缓存。',
+    '即使服务关闭多日未触发定时任务，重新打开后点击一键补齐即可自动补回所有落后交易日与近一年中间空洞，并自动刷新内存因子缓存。',
+    '盘中手动执行会自动按最近已收盘交易日截断（美股 16:15 ET），绝不写入未收盘 K 线；执行记录默认保留最近 3 天。',
+  ]
+}
 
 function cronToHuman(expr: string, tz = 'Asia/Shanghai'): string {
   try {
@@ -82,14 +92,17 @@ function LogModal({ runId, isRunning, onClose }: { runId: number; isRunning?: bo
   )
 }
 
-const CATEGORY_ORDER: { key: string; title: string; subtitle: string }[] = [
-  { key: 'data', title: '行情补齐与数据维护', subtitle: '支持停服多日后手动一键补齐缺失交易日与中间空洞，盘中自动截断不写入未收盘 K 线' },
-  { key: 'strategy', title: '模拟盘调度', subtitle: '紧随美股收盘行情补齐之后，纯本地自动推进模拟账户' },
-  { key: 'maintenance', title: '系统维护', subtitle: '定期清理过期日志文件与调度执行记录' },
-  { key: 'custom', title: '自定义任务', subtitle: '用户手动创建的调度命令（支持随时编辑与删除）' },
-]
+function getCategoryOrder(market: LabMarket): { key: string; title: string; subtitle: string }[] {
+  const mLabel = market === 'cn' ? 'A 股' : '美股'
+  return [
+    { key: 'data', title: `${mLabel}行情补齐与数据维护`, subtitle: '支持停服多日后手动一键补齐缺失交易日与中间空洞，盘中自动截断不写入未收盘 K 线' },
+    { key: 'strategy', title: `${mLabel}模拟盘调度`, subtitle: `紧随${mLabel}收盘行情补齐之后，纯本地自动推进${mLabel}模拟盘组合` },
+    { key: 'maintenance', title: '系统维护', subtitle: '定期清理过期日志文件与调度执行记录（双工作区共用）' },
+    { key: 'custom', title: '自定义任务', subtitle: `当前${mLabel}工作区的自定义调度命令（支持随时编辑与删除）` },
+  ]
+}
 
-export default function Scheduler() {
+export default function Scheduler({ market = 'us' }: { market?: LabMarket }) {
   const [selectedLog, setSelectedLog] = useState<{ id: number; running: boolean } | null>(null)
   const [editTask, setEditTask] = useState<any | null>(null)
   const [runFilterTask, setRunFilterTask] = useState<string>('')
@@ -117,8 +130,8 @@ export default function Scheduler() {
   }, [editTask?.cron_expr, editTask?.tz])
 
   const { data: tasks = [], isLoading: tasksLoading, isError: tasksError } = useQuery({
-    queryKey: ['scheduler-tasks'],
-    queryFn: getSchedulerTasks,
+    queryKey: ['scheduler-tasks', market],
+    queryFn: () => getSchedulerTasks(market),
     refetchInterval: (query) => {
       const data = query.state.data as any[] | undefined
       const hasRunning = data?.some(t => t.is_running || t.last_run?.status === 'running') || localRunning.size > 0
@@ -128,8 +141,8 @@ export default function Scheduler() {
   })
 
   const { data: dataStatus, isFetching: statusFetching, refetch: refetchDataStatus } = useQuery({
-    queryKey: ['scheduler-data-status'],
-    queryFn: getSchedulerDataStatus,
+    queryKey: ['scheduler-data-status', market],
+    queryFn: () => getSchedulerDataStatus(market),
     staleTime: 15_000,
     refetchInterval: (query) => {
       const running = query.state.data?.running_data_tasks
@@ -141,8 +154,8 @@ export default function Scheduler() {
   const todayBJ = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' })
 
   const { data: runs = [], isLoading: runsLoading } = useQuery({
-    queryKey: ['task-runs', runFilterTask],
-    queryFn: () => getTaskRuns(runFilterTask || undefined, 50),
+    queryKey: ['task-runs', market, runFilterTask],
+    queryFn: () => getTaskRuns(runFilterTask || undefined, 50, market),
     refetchInterval: (query) => {
       const data = query.state.data as any[] | undefined
       const hasRunning = data?.some(r => r.status === 'running') || localRunning.size > 0
@@ -167,29 +180,37 @@ export default function Scheduler() {
     }
   }
 
-  // 当任意运行中任务结束时立即刷新执行记录，数据任务结束时联动刷新行情与业务扫描缓存
-  const prevRunningAnyCount = useRef(0)
+  // 当任意运行中任务结束时立即刷新执行记录，并按任务域联动刷新模拟盘/风控/行情缓存
+  const prevRunningSet = useRef<Set<string>>(new Set())
   useEffect(() => {
-    if (prevRunningAnyCount.current > runningTaskIds.size) {
-      queryClient.invalidateQueries({ queryKey: ['task-runs'] })
-      queryClient.invalidateQueries({ queryKey: ['scheduler-tasks'] })
+    const finished: string[] = []
+    prevRunningSet.current.forEach(id => {
+      if (!runningTaskIds.has(id)) finished.push(id)
+    })
+    if (finished.length > 0) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.scheduler.runs(market) })
+      queryClient.invalidateQueries({ queryKey: queryKeys.scheduler.tasks(market) })
+      if (finished.some(id => id === 'paper_trader' || id === 'cn_paper_trader')) {
+        invalidateLabDomain(queryClient)
+      }
+      if (finished.includes('risk_snapshot')) {
+        invalidateRiskDomain(queryClient)
+      }
     }
-    prevRunningAnyCount.current = runningTaskIds.size
-  }, [runningTaskIds.size, queryClient])
+    prevRunningSet.current = new Set(runningTaskIds)
+  }, [runningTaskIds.size, queryClient, market])
 
   const prevRunningDataCount = useRef(0)
-  const currentRunningDataCount = ['data_update', 'cn_data_update', 'data_health_check']
-    .filter(id => runningTaskIds.has(id)).length
+  const watchedDataTasks = market === 'cn'
+    ? ['cn_data_update']
+    : ['data_update', 'russell2000_data_update', 'data_health_check']
+  const currentRunningDataCount = watchedDataTasks.filter(id => runningTaskIds.has(id)).length
   useEffect(() => {
     if (prevRunningDataCount.current > 0 && currentRunningDataCount === 0) {
-      queryClient.invalidateQueries({ queryKey: ['scheduler-data-status'] })
-      queryClient.invalidateQueries({ queryKey: ['data-freshness'] })
-      queryClient.invalidateQueries({ queryKey: ['cn-freshness'] })
-      queryClient.invalidateQueries({ queryKey: ['factors-scan'] })
-      queryClient.invalidateQueries({ queryKey: ['cn-scan'] })
+      invalidateMarketDataDomain(queryClient, market)
     }
     prevRunningDataCount.current = currentRunningDataCount
-  }, [currentRunningDataCount, queryClient])
+  }, [currentRunningDataCount, queryClient, market])
 
   const toggleMutation = useMutation({
     mutationFn: (task: any) => upsertSchedulerTask({
@@ -198,8 +219,9 @@ export default function Scheduler() {
       command: task.command,
       cron_expr: task.cron_expr,
       enabled: !task.enabled,
+      market: task.market,
     }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['scheduler-tasks'] }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['scheduler-tasks', market] }),
   })
 
   const runNowMutation = useMutation({
@@ -208,9 +230,9 @@ export default function Scheduler() {
       return runTaskNow(taskId)
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['task-runs'] })
-      queryClient.invalidateQueries({ queryKey: ['scheduler-tasks'] })
-      queryClient.invalidateQueries({ queryKey: ['scheduler-data-status'] })
+      queryClient.invalidateQueries({ queryKey: ['task-runs', market] })
+      queryClient.invalidateQueries({ queryKey: ['scheduler-tasks', market] })
+      queryClient.invalidateQueries({ queryKey: ['scheduler-data-status', market] })
     },
     onError: (_err, taskId) => {
       setLocalRunning(prev => { const s = new Set(prev); s.delete(taskId); return s })
@@ -220,30 +242,33 @@ export default function Scheduler() {
   const cancelMutation = useMutation({
     mutationFn: (taskId: string) => cancelSchedulerTask(taskId),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['task-runs'] })
-      queryClient.invalidateQueries({ queryKey: ['scheduler-tasks'] })
-      queryClient.invalidateQueries({ queryKey: ['scheduler-data-status'] })
+      queryClient.invalidateQueries({ queryKey: ['task-runs', market] })
+      queryClient.invalidateQueries({ queryKey: ['scheduler-tasks', market] })
+      queryClient.invalidateQueries({ queryKey: ['scheduler-data-status', market] })
     },
   })
 
   useEffect(() => {
     if (localRunning.size === 0) return
-    const knownIds = new Set((runs as any[]).map((r: any) => r.task_id))
+    const activeServerIds = new Set<string>([
+      ...(tasks as any[]).filter(t => t.is_running).map(t => t.task_id),
+      ...(runs as any[]).filter(r => r.status === 'running').map(r => r.task_id),
+    ])
     setLocalRunning(prev => {
       const next = new Set(prev)
-      prev.forEach(id => { if (knownIds.has(id)) next.delete(id) })
+      prev.forEach(id => { if (activeServerIds.has(id)) next.delete(id) })
       return next.size === prev.size ? prev : next
     })
-  }, [runs, localRunning.size])
+  }, [tasks, runs, localRunning.size])
 
   const deleteRunMutation = useMutation({
     mutationFn: (runId: number) => deleteTaskRun(runId),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['task-runs'] }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['task-runs', market] }),
   })
 
   const deleteTaskMutation = useMutation({
     mutationFn: (taskId: string) => deleteSchedulerTask(taskId),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['scheduler-tasks'] }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['scheduler-tasks', market] }),
   })
 
   const saveMutation = useMutation({
@@ -253,9 +278,10 @@ export default function Scheduler() {
       command: body.command,
       cron_expr: body.cron_expr,
       enabled: body.enabled,
+      market: body.market ?? market,
     }),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['scheduler-tasks'] })
+      queryClient.invalidateQueries({ queryKey: ['scheduler-tasks', market] })
       setEditTask(null)
     },
   })
@@ -376,16 +402,21 @@ export default function Scheduler() {
     )
   }
 
+  const marketLabel = market === 'cn' ? 'A股' : '美股'
+  const categoryOrder = getCategoryOrder(market)
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <div className="flex items-center gap-2">
-            <h1 className="text-lg font-semibold text-white">任务调度与行情补齐中心</h1>
-            <PageRuleTip title="调度与补齐规则" items={SCHEDULER_RULES} />
+            <h1 className="text-lg font-semibold text-white">{marketLabel}任务调度与行情补齐</h1>
+            <PageRuleTip title={`${marketLabel}调度与补齐规则`} items={getSchedulerRules(market)} />
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
-            统一管理美股 / A 股 K 线补齐、数据健康修复与策略定时任务，支持服务离线后随时手动补回丢失交易日
+            {market === 'cn'
+              ? '管理 A 股三板块（主板 / 创业板 / 科创板）K 线补齐与 A 股模拟盘定时任务，支持服务离线后随时手动补回丢失交易日'
+              : '管理美股 K 线补齐、风险快照预热、数据健康修复与美股模拟盘定时任务，支持服务离线后随时手动补回丢失交易日'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -397,7 +428,15 @@ export default function Scheduler() {
             {statusFetching ? '检查中…' : '↻ 刷新行情状态'}
           </button>
           <button
-            onClick={() => setEditTask({ task_id: '', name: '', command: '', cron_expr: '0 14 * * 1-5', enabled: true, _new: true })}
+            onClick={() => setEditTask({
+              task_id: '',
+              name: '',
+              command: '',
+              cron_expr: market === 'cn' ? '0 16 * * 1-5' : '0 8 * * 2-6',
+              enabled: true,
+              market,
+              _new: true,
+            })}
             className="px-3 py-1.5 text-sm bg-blue-600 hover:bg-blue-500 text-white rounded transition-colors"
           >
             + 新建任务
@@ -405,11 +444,9 @@ export default function Scheduler() {
         </div>
       </div>
 
-      {/* 本地行情数据状态总览（集中补齐控制面板） */}
-      {dataStatus && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {/* 美股核心池状态卡 */}
-          <div className="bg-slate-800 rounded-lg border border-slate-700 p-4 flex flex-col justify-between gap-3">
+      {/* 本地行情数据状态总览（按当前工作区严格隔离展示） */}
+      {dataStatus && market === 'us' && usFresh && (
+        <div className="bg-slate-800 rounded-lg border border-slate-700 p-4 flex flex-col justify-between gap-3">
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -499,10 +536,11 @@ export default function Scheduler() {
                 </button>
               )}
             </div>
-          </div>
+        </div>
+      )}
 
-          {/* A股三板块状态卡 */}
-          <div className="bg-slate-800 rounded-lg border border-slate-700 p-4 flex flex-col justify-between gap-3">
+      {dataStatus && market === 'cn' && cnOverview && (
+        <div className="bg-slate-800 rounded-lg border border-slate-700 p-4 flex flex-col justify-between gap-3">
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -592,7 +630,6 @@ export default function Scheduler() {
                 目标收盘日：{cnOverview?.boards?.main?.target_date ?? '—'}
               </span>
             </div>
-          </div>
         </div>
       )}
 
@@ -630,7 +667,7 @@ export default function Scheduler() {
         <div className="text-center py-10 text-slate-400 text-sm">暂无任务，点击「+ 新建任务」添加</div>
       ) : (
         <div className="space-y-5">
-          {CATEGORY_ORDER.map(cat => {
+          {categoryOrder.map(cat => {
             const groupTasks = (tasks as any[]).filter(t => (t.category || 'custom') === cat.key)
             if (groupTasks.length === 0) return null
             return (

@@ -1,17 +1,46 @@
-import { NavLink, Outlet, useNavigate } from 'react-router-dom'
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { getSchedulerDataStatus } from '../api/client'
+import { getSchedulerDataStatus, type LabMarket } from '../api/client'
+import ErrorBoundary from './ErrorBoundary'
 
-const NAV = [
-  { to: '/',          label: '持仓总览',   icon: '📊' },
-  { to: '/backtest',  label: '回测',       icon: '📈' },
-  { to: '/scanner',   label: '市场扫描',   icon: '🔭' },
-  { to: '/cn',        label: 'A股量化',    icon: '🇨🇳' },
-  { to: '/risk',      label: '风险监控',   icon: '🛡️' },
-  { to: '/scheduler', label: '任务调度',   icon: '⏰' },
-  { to: '/config',    label: '系统配置',   icon: '⚙️' },
-]
+const WORKSPACE_STORAGE_KEY = 'activeWorkspace'
+
+export function readSavedWorkspace(): LabMarket {
+  try {
+    return localStorage.getItem(WORKSPACE_STORAGE_KEY) === 'cn' ? 'cn' : 'us'
+  } catch {
+    return 'us'
+  }
+}
+
+interface NavItem {
+  to: string
+  label: string
+  icon: string
+  end?: boolean
+}
+
+const NAV_BY_WORKSPACE: Record<LabMarket, NavItem[]> = {
+  us: [
+    { to: '/us',           label: '今日决策', icon: '📋', end: true },
+    { to: '/us/paper',     label: '模拟盘',   icon: '💼' },
+    { to: '/us/backtest',  label: '回测',     icon: '📈' },
+    { to: '/us/scanner',   label: '市场扫描', icon: '🔭' },
+    { to: '/us/risk',      label: '风险监控', icon: '🛡️' },
+    { to: '/us/scheduler', label: '任务调度', icon: '⏰' },
+    { to: '/us/config',    label: '系统配置', icon: '⚙️' },
+  ],
+  cn: [
+    { to: '/cn',           label: '今日决策', icon: '📋', end: true },
+    { to: '/cn/paper',     label: '模拟盘',   icon: '💼' },
+    { to: '/cn/backtest',  label: '策略回测', icon: '📈' },
+    { to: '/cn/scanner',   label: '选股扫描', icon: '🔭' },
+    { to: '/cn/scheduler', label: '任务调度', icon: '⏰' },
+  ],
+}
+
+const SHARED_SUBPATHS = new Set(['', '/paper', '/backtest', '/scanner', '/scheduler'])
 
 type Theme = 'light' | 'dark' | 'system'
 
@@ -136,30 +165,61 @@ function ThemeToggle() {
   )
 }
 
-function ETClock() {
-  const [time, setTime] = useState('')
+function isUsEasternDst(d: Date): boolean {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    timeZoneName: 'short',
+  }).formatToParts(d)
+  const tzName = parts.find(p => p.type === 'timeZoneName')?.value ?? ''
+  return tzName === 'EDT' || tzName === 'GMT-4'
+}
+
+function MarketClock({ market }: { market: LabMarket }) {
+  const [clock, setClock] = useState<{ text: string; title: string }>({ text: '', title: '' })
   useEffect(() => {
+    const timeZone = market === 'cn' ? 'Asia/Shanghai' : 'America/New_York'
     const tick = () => {
-      const now = new Date().toLocaleString('zh-CN', {
-        timeZone: 'America/New_York',
+      const d = new Date()
+      const formatted = d.toLocaleString('zh-CN', {
+        timeZone,
         month: '2-digit', day: '2-digit',
         hour: '2-digit', minute: '2-digit', second: '2-digit',
         hour12: false,
       })
-      setTime('美东 ' + now)
+      if (market === 'cn') {
+        setClock({
+          text: `北京 ${formatted}`,
+          title: '北京时间（CST · UTC+8 · A股交易时段 09:30–11:30 / 13:00–15:00）',
+        })
+      } else {
+        const dst = isUsEasternDst(d)
+        const season = dst ? '夏令时' : '冬令时'
+        setClock({
+          text: `美东(${season}) ${formatted}`,
+          title: dst
+            ? '美东夏令时（EDT · UTC-4 · 常规盘 北京时间 21:30–04:00）'
+            : '美东冬令时（EST · UTC-5 · 常规盘 北京时间 22:30–05:00）',
+        })
+      }
     }
     tick()
     const id = setInterval(tick, 1000)
     return () => clearInterval(id)
-  }, [])
-  return <span className="text-xs text-slate-400 font-mono">{time}</span>
+  }, [market])
+  return (
+    <span className="text-xs text-slate-400 font-mono" title={clock.title}>
+      {clock.text}
+    </span>
+  )
 }
 
-function DataFreshnessBadge() {
+function DataFreshnessBadge({ market }: { market: LabMarket }) {
   const navigate = useNavigate()
+  const schedulerPath = market === 'cn' ? '/cn/scheduler' : '/us/scheduler'
+
   const { data: status } = useQuery({
-    queryKey: ['scheduler-data-status'],
-    queryFn: getSchedulerDataStatus,
+    queryKey: ['scheduler-data-status', market],
+    queryFn: () => getSchedulerDataStatus(market),
     staleTime: 30_000,
     refetchInterval: query => {
       const running = query.state.data?.running_data_tasks
@@ -168,28 +228,22 @@ function DataFreshnessBadge() {
     refetchOnWindowFocus: false,
   })
 
-  if (!status?.us) return null
+  if (!status) return null
 
-  const freshness = status.us
-  const cn = status.cn
   const runningTasks = Object.keys(status.running_data_tasks ?? {})
-  const isRunning = runningTasks.length > 0
-
-  const shortDate = freshness.local_as_of ? freshness.local_as_of.slice(5) : '无数据'
-  const lag = freshness.lag_trading_days
-  const phaseLabel = freshness.market_status?.label ?? ''
-
-  if (isRunning) {
+  if (runningTasks.length > 0) {
     const labelMap: Record<string, string> = {
       data_update: '美股补齐中',
+      russell2000_data_update: '罗素2000补齐中',
       cn_data_update: 'A股补齐中',
       data_health_check: '健康修复中',
-      market_scan: '因子预热中',
     }
-    const label = runningTasks.length === 1 ? (labelMap[runningTasks[0]] ?? '数据任务运行中') : `数据任务 (${runningTasks.length})`
+    const label = runningTasks.length === 1
+      ? (labelMap[runningTasks[0]] ?? '数据任务运行中')
+      : `数据任务 (${runningTasks.length})`
     return (
       <button
-        onClick={() => navigate('/scheduler')}
+        onClick={() => navigate(schedulerPath)}
         title={`任务调度正在执行：${runningTasks.join(', ')} · 点击前往任务调度查看日志`}
         className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-blue-500/60 bg-blue-900/30 text-blue-300 text-xs transition-colors"
       >
@@ -202,45 +256,80 @@ function DataFreshnessBadge() {
     )
   }
 
-  const unfillable = freshness.unfillable_symbols ?? []
-  const unfillableNote = unfillable.length > 0
-    ? `（另有 ${unfillable.length} 只上游异常保留旧档：${unfillable.slice(0, 5).join(', ')}${unfillable.length > 5 ? '...' : ''}）`
-    : ''
-  const cnActionablePending = (cn?.total_behind ?? 0) + (cn?.total_missing ?? 0)
-  const cnSuspendedCount = (cn?.total_unfillable ?? 0) + (cn?.total_long_stale ?? 0)
-  const cnSuspendedNote = cnSuspendedCount > 0 ? `（另有停牌/退市保留旧档 ${cnSuspendedCount} 只）` : ''
-  const cnLagNote = cn?.needs_sync
-    ? ` · A股有 ${cnActionablePending} 只待补（最大落后 ${cn.max_lag_trading_days} 日）`
-    : ` · A股三板块已同步${cnSuspendedNote}`
+  if (market === 'us') {
+    const freshness = status.us
+    if (!freshness) return null
+    const shortDate = freshness.local_as_of ? freshness.local_as_of.slice(5) : '无数据'
+    const lag = freshness.lag_trading_days
+    const phaseLabel = freshness.market_status?.label ?? ''
+    const unfillable = freshness.unfillable_symbols ?? []
+    const unfillableNote = unfillable.length > 0
+      ? `（另有 ${unfillable.length} 只上游异常保留旧档：${unfillable.slice(0, 5).join(', ')}${unfillable.length > 5 ? '...' : ''}）`
+      : ''
 
-  if (freshness.status === 'up_to_date' && !cn?.needs_sync) {
+    if (freshness.status === 'up_to_date') {
+      return (
+        <button
+          onClick={() => navigate(schedulerPath)}
+          title={`美股已同步至 ${freshness.local_as_of ?? '-'}（${phaseLabel}）${unfillableNote} · 点击前往美股任务调度`}
+          className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-600 text-slate-300 hover:border-slate-400 text-xs transition-colors"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+          <span className="font-mono">美股行情 {shortDate}</span>
+        </button>
+      )
+    }
+
+    const label = lag != null && lag > 0
+      ? `美股 ${shortDate} · 落后${lag}日`
+      : `美股 ${shortDate} · 待补齐`
     return (
       <button
-        onClick={() => navigate('/scheduler')}
-        title={`美股已同步至 ${freshness.local_as_of ?? '-'}（${phaseLabel}）${unfillableNote}${cnLagNote} · 点击前往任务调度`}
-        className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-600 text-slate-300 hover:border-slate-400 text-xs transition-colors"
+        onClick={() => navigate(schedulerPath)}
+        title={`美股目标收盘日 ${freshness.target_date}（${phaseLabel}）· 点击前往美股任务调度补齐`}
+        className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-amber-700 bg-amber-900/40 text-amber-300 hover:border-amber-500 text-xs transition-colors"
       >
-        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-        <span className="font-mono">行情 {shortDate}</span>
+        <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+        <span className="font-mono">{label}</span>
       </button>
     )
   }
 
-  let label: string
-  if (freshness.status !== 'up_to_date') {
-    label = lag != null && lag > 0
-      ? `美股 ${shortDate} · 落后${lag}日`
-      : `美股 ${shortDate} · 待补齐`
-  } else {
-    label = cn.max_lag_trading_days > 0
-      ? `美股 ${shortDate} · A股落后${cn.max_lag_trading_days}日`
-      : `美股 ${shortDate} · A股待补`
+  // market === 'cn'
+  const cn = status.cn
+  if (!cn) return null
+  const mainBoard = cn.boards?.main
+  const asOfDates = (['main', 'chinext', 'star'] as const)
+    .map(k => cn.boards?.[k]?.local_as_of)
+    .filter((d): d is string => Boolean(d))
+    .sort()
+  const latestCnDate = asOfDates.length > 0 ? asOfDates[asOfDates.length - 1] : null
+  const shortDate = latestCnDate ? latestCnDate.slice(5) : '无数据'
+  const phaseLabel = mainBoard?.market_status?.label ?? ''
+  const cnActionablePending = (cn.total_behind ?? 0) + (cn.total_missing ?? 0)
+  const cnSuspendedCount = (cn.total_unfillable ?? 0) + (cn.total_long_stale ?? 0)
+  const cnSuspendedNote = cnSuspendedCount > 0 ? `（另有停牌/退市保留旧档 ${cnSuspendedCount} 只）` : ''
+
+  if (!cn.needs_sync) {
+    return (
+      <button
+        onClick={() => navigate(schedulerPath)}
+        title={`A股三板块已同步至 ${latestCnDate ?? '-'}（${phaseLabel}）${cnSuspendedNote} · 点击前往 A股任务调度`}
+        className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-600 text-slate-300 hover:border-slate-400 text-xs transition-colors"
+      >
+        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+        <span className="font-mono">A股行情 {shortDate}</span>
+      </button>
+    )
   }
 
+  const label = cn.max_lag_trading_days > 0
+    ? `A股 ${shortDate} · 落后${cn.max_lag_trading_days}日`
+    : `A股 ${shortDate} · 待补${cnActionablePending > 0 ? `(${cnActionablePending})` : ''}`
   return (
     <button
-      onClick={() => navigate('/scheduler')}
-      title={`美股目标收盘日 ${freshness.target_date}（${phaseLabel}）${cnLagNote} · 点击前往任务调度统一补齐`}
+      onClick={() => navigate(schedulerPath)}
+      title={`A股目标收盘日 ${mainBoard?.target_date ?? '—'}（${phaseLabel}）· 待补 ${cnActionablePending} 只 · 点击前往 A股任务调度补齐`}
       className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-amber-700 bg-amber-900/40 text-amber-300 hover:border-amber-500 text-xs transition-colors"
     >
       <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
@@ -250,30 +339,100 @@ function DataFreshnessBadge() {
 }
 
 export default function Layout() {
+  const location = useLocation()
+  const navigate = useNavigate()
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('sidebarCollapsed') === '1')
   useEffect(() => { localStorage.setItem('sidebarCollapsed', collapsed ? '1' : '0') }, [collapsed])
+
+  const workspace: LabMarket = location.pathname.startsWith('/cn') ? 'cn' : 'us'
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WORKSPACE_STORAGE_KEY, workspace)
+    } catch {
+      // ignore storage failure
+    }
+  }, [workspace])
+
+  const switchWorkspace = (target: LabMarket) => {
+    if (target === workspace) return
+    const stripped = location.pathname.replace(/^\/(us|cn)(?=\/|$)/, '')
+    const subPath = stripped === '/' ? '' : stripped
+    const nextPath = SHARED_SUBPATHS.has(subPath) ? `/${target}${subPath}` : `/${target}`
+    navigate(nextPath)
+  }
+
+  const navItems = NAV_BY_WORKSPACE[workspace]
 
   return (
     <div className="flex h-screen bg-slate-900 text-slate-200 overflow-hidden">
       {/* 侧边栏 */}
-      <aside className={`${collapsed ? 'w-14' : 'w-48'} flex-shrink-0 bg-slate-800 flex flex-col transition-all duration-200`}>
-        <div className={`py-4 ${collapsed ? 'px-0 flex justify-center' : 'px-4'}`}>
+      <aside className={`${collapsed ? 'w-14' : 'w-48'} flex-shrink-0 bg-slate-800 border-r border-slate-700/60 flex flex-col transition-all duration-200`}>
+        <div className={`pt-4 pb-3 ${collapsed ? 'px-0 flex justify-center' : 'px-4'}`}>
           <div className="flex items-center gap-2.5">
             <img src="/logo.png" alt="logo" className="w-8 h-8 rounded-lg object-contain flex-shrink-0" />
             {!collapsed && (
-              <div>
+              <div className="min-w-0">
                 <div className="text-sm font-bold text-slate-200">QuanTrading</div>
-                <div className="text-xs text-slate-400 mt-0.5">量化策略与回测平台</div>
+                <div className="text-xs text-slate-400 mt-0.5 truncate">
+                  {workspace === 'cn' ? 'A股量化工作区' : '美股量化工作区'}
+                </div>
               </div>
             )}
           </div>
         </div>
-        <nav className="flex-1 py-3">
-          {NAV.map(item => (
+
+        {/* 双工作区独立切换胶囊 */}
+        <div className={`${collapsed ? 'px-1.5' : 'px-3'} pb-2`}>
+          {collapsed ? (
+            <button
+              type="button"
+              onClick={() => switchWorkspace(workspace === 'us' ? 'cn' : 'us')}
+              title={`当前：${workspace === 'us' ? '美股工作区' : 'A股工作区'} · 点击切换至${workspace === 'us' ? 'A股' : '美股'}工作区`}
+              className="w-full py-1.5 rounded-lg bg-slate-900/70 border border-slate-700 hover:border-blue-500 flex items-center justify-center text-base transition-colors"
+            >
+              {workspace === 'us' ? '🇺🇸' : '🇨🇳'}
+            </button>
+          ) : (
+            <div
+              role="group"
+              aria-label="工作区切换"
+              className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-900/70 border border-slate-700"
+            >
+              {(
+                [
+                  { key: 'us' as LabMarket, icon: '🇺🇸', label: '美股' },
+                  { key: 'cn' as LabMarket, icon: '🇨🇳', label: 'A股' },
+                ]
+              ).map(ws => {
+                const active = workspace === ws.key
+                return (
+                  <button
+                    key={ws.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => switchWorkspace(ws.key)}
+                    className={`flex items-center justify-center gap-1 py-1.5 rounded-md text-xs transition-colors ${
+                      active
+                        ? 'bg-blue-600 text-white font-medium shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-700/60'
+                    }`}
+                  >
+                    <span>{ws.icon}</span>
+                    <span>{ws.label}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        <nav className="flex-1 py-2">
+          {navItems.map(item => (
             <NavLink
               key={item.to}
               to={item.to}
-              end={item.to === '/'}
+              end={item.end}
               title={collapsed ? item.label : undefined}
               className={({ isActive }) =>
                 `flex items-center gap-2 ${collapsed ? 'justify-center px-0' : 'px-4'} py-2.5 text-sm transition-colors border-l-[4px] ${
@@ -298,7 +457,7 @@ export default function Layout() {
       {/* 主内容区 */}
       <div className="flex-1 flex flex-col overflow-hidden">
         {/* 顶栏 */}
-        <header className="h-12 bg-slate-800 flex items-center justify-between px-5 flex-shrink-0">
+        <header className="h-12 bg-slate-800 border-b border-slate-700/60 flex items-center justify-between px-5 flex-shrink-0">
           <div className="flex items-center gap-2">
             <button
               onClick={() => setCollapsed(c => !c)}
@@ -311,15 +470,17 @@ export default function Layout() {
             </button>
           </div>
           <div className="flex items-center gap-4">
-            <DataFreshnessBadge />
-            <ETClock />
+            <DataFreshnessBadge market={workspace} />
+            <MarketClock market={workspace} />
             <ThemeToggle />
           </div>
         </header>
 
         {/* 页面内容 */}
         <main className="flex-1 overflow-auto p-5">
-          <Outlet />
+          <ErrorBoundary resetKey={location.pathname}>
+            <Outlet />
+          </ErrorBoundary>
         </main>
       </div>
     </div>

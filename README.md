@@ -44,8 +44,8 @@ cd web/frontend && pnpm install --frozen-lockfile && pnpm run build && cd ../..
 
 | 页面 | URL | 说明 |
 |------|-----|------|
-| 持仓总览（本地模拟盘） | `/` | 独立 SQLite 模拟账本（`paper_*` 表），基于本地 Parquet 每日推进客观 RS 动量策略，展示持仓、止损监控、净值曲线（对比 SPY）、下日候选信号与成交 CSV 导出 |
-| 回测 | `/backtest` | 3 个 Tab：**策略回测**（含 Walk-Forward 与历史记录）/ **单股回测**（纯现金 1x EMA21 补仓 vs RSMomentum / B&H）/ **股票对比**（多只正股或宽基指数收益、回撤与相关性对比） |
+| 策略实验室（多组合模拟盘） | `/` | 统一策略实验室 SQLite 账本（`lab_*` 表），支持美股/A 股多策略模拟组合并行对照（RS 动量 / A 股 RS / 周期轮动）、10% 恐慌子弹与弱市轻仓插件、历史预热与实盘收益隔离、持仓/止损监控、下日候选信号与成交 CSV 导出 |
+| 回测 | `/backtest` | 3 个 Tab：**策略回测**（含 Walk-Forward、恐慌子弹插件与历史记录）/ **单股回测**（纯现金 1x EMA21 补仓 vs RSMomentum / B&H）/ **股票对比**（多只正股或宽基指数收益、回撤与相关性对比） |
 | 市场扫描 | `/scanner` | 纯本地美股多池（SP500+NDX / SP500 / NDX / Russell2000 / 三池合并）因子扫描，秒开，点击代码弹出共享 K 线与基本面详情 |
 | A股量化 | `/cn` | 沪深主板（±10%）、创业板（±20%）、科创板（±20%，200 股起步）三板块严格隔离的**策略回测**与**选股扫描**（RS 趋势动量 + 周期动能轮动 + 板块大盘温度） |
 | 风险监控 | `/risk` | 风险总览 / 市场与组合（VIX 期限结构 + 模拟盘持仓相关性）/ 杠杆压力监控 |
@@ -63,8 +63,9 @@ cd web/frontend && pnpm install --frozen-lockfile && pnpm run build && cd ../..
 | `log_cleanup` | 清理 3 天前过期日志、过期执行记录及已下线任务孤儿记录（保护 `trading.log` / `server.log`） | `0 5 * * *`（每天 05:00） |
 | `data_update` | 美股行情补齐（`SP500+NDX` + 宽基/11 行业 ETF，支持停服多日补齐与 SPY 对照空洞修复） | `15 6 * * 2-6`（周二至六 06:15） |
 | `risk_snapshot` | 风险快照预热（风险温度计 + 美股杠杆压力落盘，FINRA 月度数据 7 天缓存，保障「风险监控」秒开） | `25 6 * * 2-6`（周二至六 06:25） |
-| `paper_trader` | 本地模拟盘收盘后推进（`--step --no-update`，直接复用本地最新行情） | `30 6 * * 2-6`（周二至六 06:30） |
+| `paper_trader` | 美股策略实验室所有运行中组合收盘后批量推进（`lab_svc --step --market us --no-update`，复用本地行情） | `30 6 * * 2-6`（周二至六 06:30） |
 | `cn_data_update` | A 股三板块行情补齐（主板/创业板/科创板 + 基准指数，自动记忆历史停牌日与当期停牌豁免） | `35 15 * * 1-5`（周一至五 15:35） |
+| `cn_paper_trader` | A 股策略实验室所有运行中组合收盘后批量推进（`lab_svc --step --market cn --no-update`，复用本地行情） | `50 15 * * 1-5`（周一至五 15:50） |
 | `data_health_check` | 美股全库深度健康检查与自动修复（历史缺口、价格偏移、数据空洞） | `30 7 * * 6`（每周六 07:30） |
 
 > 盘中手动执行时会自动按最近已收盘交易日截断（美股 16:15 ET / A 股 15:05 北京时间），绝不写入未收盘 K 线。
@@ -107,6 +108,8 @@ QuanTrading/
 ├── confirm_fills.py          # 可选 CLI：IB 成交回报核对
 │
 ├── core/                     # 核心基础设施
+│   ├── engine/               # 统一日线组合推进引擎（runner / plugins / market_rules / types）
+│   ├── lab_db.py             # 策略实验室 SQLite 账本（lab_* 四张表与旧账本幂等迁移）
 │   ├── data_store.py         # 美股 Parquet 本地存储（yfinance，增量+空洞修复+防盘中污染）
 │   ├── cn_data_store.py      # A 股 Parquet 本地存储（akshare，前复权+空洞记忆+防盘中污染）
 │   ├── universe.py           # 美股成分股池（sp500 / nasdaq100 / russell2000）与基本面缓存
@@ -118,12 +121,12 @@ QuanTrading/
 │   ├── market_regime.py      # 美股 MSS 市场强度评分
 │   ├── pool_policy.py        # 客观策略股票池规范策略
 │   ├── database.py           # SQLite（scheduled_tasks / task_runs / config_store / orders）
-│   ├── paper_db.py           # SQLite 本地模拟盘账本（paper_* 四张表）
 │   ├── earnings.py           # 美股财报日历与回避过滤
 │   ├── stock_news.py         # 个股公告、分析师评级与新闻
 │   └── logger.py             # 日志系统（logs/trading.log & logs/server.log）
 │
 ├── strategies/               # 策略与因子层
+│   ├── registry.py           # 策略与插件注册中心（StrategyPlugin / EngineBundle）
 │   ├── rs_momentum.py        # 美股主策略（RS 动量 5 条件）
 │   ├── ema_pullback.py       # 美股单股回测引擎（纯现金 1x EMA21 补仓）
 │   ├── dynamic_factor.py     # 动态因子组合策略
@@ -139,7 +142,7 @@ QuanTrading/
 │
 ├── web/                      # Web UI（FastAPI + React + Vite + ECharts + Tailwind）
 │   ├── server.py             # FastAPI 入口（端口 3001，零 ib_insync 加载）
-│   ├── api/                  # 路由：paper_portfolio / factors / backtest / single_backtest / comparison / cn / risk / leverage / scheduler / config
+│   ├── api/                  # 路由：lab / factors / backtest / single_backtest / comparison / cn / risk / leverage / scheduler / config
 │   ├── services/             # 业务服务层
 │   └── frontend/             # React + TypeScript 前端（dist/ 由 FastAPI 静态托管）
 │

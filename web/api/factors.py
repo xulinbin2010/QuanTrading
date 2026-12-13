@@ -123,5 +123,8 @@ def earnings(symbols: str = Query(..., description='逗号分隔的股票代码�
 @router.delete('/cache')
 def clear_cache(universe: str = Query(None)):
     """手动清除因子缓存"""
-    factor_svc.invalidate_cache(universe)
+    try:
+        factor_svc.invalidate_cache(universe)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return {'status': 'ok'}

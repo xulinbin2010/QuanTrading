@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
 import ReactECharts from 'echarts-for-react'
 import { getComparison } from '../api/client'
+import { useChartTheme as useSharedChartTheme } from '../hooks/useChartTheme'
 import DatePicker, { dateToStr } from '../components/DatePicker'
 import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import SymbolLink from '../components/SymbolLink'
@@ -63,21 +64,15 @@ function pctColor(v: number) {
 // ── 收益曲线图 ─────────────────────────────────────────────
 type Series = { symbol: string; color: string; data: { date: string; value: number }[] }
 
-function useChartTheme() {
-  const get = () => document.documentElement.classList.contains('dark')
-  const [isDark, setIsDark] = useState<boolean>(get)
-  useEffect(() => {
-    const obs = new MutationObserver(() => setIsDark(get()))
-    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
-    return () => obs.disconnect()
-  }, [])
-  return isDark
+function useComparisonChartTheme() {
+  const ct = useSharedChartTheme()
+  return ct.isDark
     ? { tooltipBg: '#1e293b', tooltipBorder: '#334155', tooltipText: '#e2e8f0', legend: '#94a3b8', axis: '#94a3b8', line: '#334155', grid: '#1e293b' }
     : { tooltipBg: '#ffffff', tooltipBorder: '#cbd5e1', tooltipText: '#1a2636', legend: '#475569', axis: '#475569', line: '#cbd5e1', grid: '#e2e8f0' }
 }
 
 function ReturnChart({ series }: { series: Series[] }) {
-  const ct = useChartTheme()
+  const ct = useComparisonChartTheme()
   if (!series.length) return null
 
   const allDates = series[0].data.map(d => d.date)
@@ -151,19 +146,23 @@ function CorrMatrix({ matrix }: { matrix: { symbols: string[]; values: number[][
           <tr>
             <th className="px-3 py-1.5 text-slate-500 text-left"></th>
             {symbols.map(s => (
-              <th key={s} className="px-3 py-1.5 text-slate-400 font-medium text-center">{s}</th>
+              <th key={s} className="px-3 py-1.5 text-slate-400 font-medium text-center">
+                <SymbolLink symbol={s} />
+              </th>
             ))}
           </tr>
         </thead>
         <tbody>
           {symbols.map((row, i) => (
             <tr key={row}>
-              <td className="px-3 py-1.5 text-slate-400 font-medium">{row}</td>
+              <td className="px-3 py-1.5 text-slate-400 font-medium">
+                <SymbolLink symbol={row} />
+              </td>
               {values[i].map((v, j) => (
                 <td key={j} className={`px-3 py-1.5 text-center font-mono ${
                   i === j ? 'text-slate-500' : v >= 0.8 ? 'text-emerald-400' : v <= 0.3 ? 'text-red-400' : 'text-slate-300'
                 }`}>
-                  {v.toFixed(3)}
+                  {Number.isFinite(v) ? v.toFixed(3) : '—'}
                 </td>
               ))}
             </tr>
@@ -188,6 +187,7 @@ export default function Comparison() {
   const [saveMode, setSaveMode] = useState(false)
   const [saveName, setSaveName] = useState('')
   const saveInputRef = useRef<HTMLInputElement>(null)
+  const reqIdRef = useRef(0)
 
   useEffect(() => { if (saveMode) saveInputRef.current?.focus() }, [saveMode])
 
@@ -215,6 +215,7 @@ export default function Comparison() {
     const st = start ?? startDate
     if (!s) { setError('请输入至少一个股票代码'); return }
 
+    const reqId = ++reqIdRef.current
     setLoading(true)
     setError('')
     setResult(null)
@@ -224,12 +225,14 @@ export default function Comparison() {
         s.split(',').map(x => x.trim().toUpperCase()).filter(Boolean),
         st,
       )
+      if (reqId !== reqIdRef.current) return
       if (data.error) { setError(data.error); return }
       setResult(data)
     } catch (e: any) {
+      if (reqId !== reqIdRef.current) return
       setError(e?.response?.data?.detail ?? e?.message ?? '请求失败')
     } finally {
-      setLoading(false)
+      if (reqId === reqIdRef.current) setLoading(false)
     }
   }, [symbols, startDate])
 
@@ -250,24 +253,24 @@ export default function Comparison() {
       {/* 标题 */}
       <div>
         <div className="flex items-center gap-2">
-          <h1 className="text-lg font-semibold text-slate-200">股票对比</h1>
+          <h1 className="text-lg font-semibold text-slate-100">股票对比</h1>
           <PageRuleTip title="股票对比规则" items={COMPARE_RULES} />
         </div>
         <p className="text-xs text-slate-400 mt-0.5">对比多只美股或宽基指数的累计收益率、最大回撤与日收益相关性</p>
       </div>
 
       {/* 控制区 */}
-      <div className="bg-slate-800 rounded-lg p-4 space-y-3 border border-slate-700">
+      <div className="bg-slate-800 rounded-xl p-4 space-y-3 border border-slate-700">
         {/* 快捷组合 */}
         <div className="space-y-1.5">
           {/* 内置组合 */}
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] text-slate-500 shrink-0">内置</span>
+            <span className="text-[11px] text-slate-400 shrink-0">内置</span>
             {BUILTIN_PRESETS.map(p => (
               <button
                 key={p.label}
                 onClick={() => handlePreset(p)}
-                className="px-2.5 py-1 text-xs rounded border border-slate-600 text-slate-300 hover:border-blue-500 hover:text-blue-300 transition-colors"
+                className="px-2.5 py-1 text-xs rounded-md border bg-slate-900/50 border-slate-700 text-slate-300 hover:border-blue-500 hover:text-blue-400 transition-colors"
               >
                 {p.label}
               </button>
@@ -276,19 +279,19 @@ export default function Comparison() {
 
           {/* 自定义组合 */}
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] text-slate-500 shrink-0">自定义</span>
+            <span className="text-[11px] text-slate-400 shrink-0">自定义</span>
             {customPresets.map(p => (
-              <span key={p.label} className="inline-flex items-center gap-0 rounded border border-slate-600 overflow-hidden">
+              <span key={p.label} className="inline-flex items-center gap-0 rounded-md border border-slate-700 bg-slate-900/50 overflow-hidden">
                 <button
                   onClick={() => handlePreset(p)}
-                  className="px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700 hover:text-blue-300 transition-colors"
+                  className="px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700 hover:text-blue-400 transition-colors"
                 >
                   {p.label}
                 </button>
                 <button
                   onClick={() => deleteCustomPreset(p.label)}
                   title="删除"
-                  className="px-1.5 py-1 text-slate-500 hover:bg-red-900/40 hover:text-red-400 transition-colors text-[10px] border-l border-slate-600"
+                  className="px-1.5 py-1 text-slate-400 hover:bg-red-900/40 hover:text-red-400 transition-colors text-[10px] border-l border-slate-700"
                 >
                   ✕
                 </button>
@@ -304,15 +307,15 @@ export default function Comparison() {
                   onChange={e => setSaveName(e.target.value)}
                   onKeyDown={e => { if (e.key === 'Enter') commitSave(); if (e.key === 'Escape') { setSaveMode(false); setSaveName('') } }}
                   placeholder="组合名称"
-                  className="bg-slate-700 border border-blue-500 rounded px-2 py-0.5 text-xs text-white placeholder-slate-500 focus:outline-none w-28"
+                  className="bg-slate-900 border border-blue-500 rounded-md px-2 py-0.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none w-28"
                 />
-                <button onClick={commitSave} className="text-xs px-1.5 py-0.5 bg-blue-600 hover:bg-blue-500 text-white rounded transition-colors">保存</button>
+                <button onClick={commitSave} className="text-xs px-2 py-0.5 bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors">保存</button>
                 <button onClick={() => { setSaveMode(false); setSaveName('') }} className="text-xs px-1.5 py-0.5 text-slate-400 hover:text-slate-200 transition-colors">取消</button>
               </span>
             ) : (
               <button
                 onClick={() => setSaveMode(true)}
-                className="px-2 py-1 text-xs rounded border border-dashed border-slate-600 text-slate-500 hover:border-blue-500 hover:text-blue-400 transition-colors"
+                className="px-2 py-1 text-xs rounded-md border border-dashed border-slate-600 text-slate-400 hover:border-blue-500 hover:text-blue-400 transition-colors"
               >
                 + 保存当前
               </button>
@@ -330,25 +333,25 @@ export default function Comparison() {
               onChange={e => setSymbols(e.target.value.toUpperCase())}
               onKeyDown={e => e.key === 'Enter' && run()}
               placeholder="NVDA,AAPL,MSFT,SPY"
-              className="w-full bg-slate-700 border border-slate-600 rounded px-3 py-1.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
+              className="w-full bg-slate-900 border border-slate-600 rounded-md px-3 py-1.5 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-blue-500"
             />
           </div>
 
           {/* 时间范围 + 对比按钮 同行 */}
           <div className="flex items-center gap-3 flex-wrap">
-            <div className="text-xs text-slate-500 shrink-0">区间</div>
+            <div className="text-xs text-slate-400 shrink-0">区间</div>
 
             {/* 预设 + 自定义 连排按钮组 */}
-            <div className="flex items-center rounded overflow-hidden border border-slate-600">
+            <div className="flex items-center rounded-md overflow-hidden border border-slate-700 bg-slate-900/50">
               {DATE_PRESETS.map((p, i) => (
                 <button
                   key={p.label}
                   onClick={() => handleDatePreset(p)}
                   className={`px-3 py-1.5 text-xs transition-colors
-                    ${i > 0 ? 'border-l border-slate-600' : ''}
+                    ${i > 0 ? 'border-l border-slate-700' : ''}
                     ${activeDatePreset === p.label
                       ? 'bg-blue-600 text-white font-medium'
-                      : 'text-slate-300 hover:bg-slate-700 hover:text-white'
+                      : 'text-slate-300 hover:bg-slate-700'
                     }`}
                 >
                   {p.label}
@@ -357,10 +360,10 @@ export default function Comparison() {
               {/* 自定义 按钮 */}
               <button
                 onClick={() => setActiveDatePreset('')}
-                className={`px-3 py-1.5 text-xs border-l border-slate-600 transition-colors
+                className={`px-3 py-1.5 text-xs border-l border-slate-700 transition-colors
                   ${activeDatePreset === ''
-                    ? 'bg-slate-600 text-white font-medium'
-                    : 'text-slate-400 hover:bg-slate-700 hover:text-white'
+                    ? 'bg-blue-600 text-white font-medium'
+                    : 'text-slate-400 hover:bg-slate-700 hover:text-slate-200'
                   }`}
               >
                 自定义
@@ -370,7 +373,7 @@ export default function Comparison() {
             {/* 自定义日期选择器：仅当选择「自定义」时展开 */}
             {activeDatePreset === '' && (
               <div className="flex items-center gap-1.5">
-                <span className="text-xs text-slate-500">从</span>
+                <span className="text-xs text-slate-400">从</span>
                 <DatePicker
                   value={startDate}
                   onChange={v => { if (v) setStartDate(v) }}
@@ -380,7 +383,7 @@ export default function Comparison() {
 
             {/* 当前生效日期提示 */}
             {activeDatePreset !== '' && (
-              <span className="text-xs text-slate-500">
+              <span className="text-xs text-slate-400">
                 从 {startDate}
               </span>
             )}
@@ -388,7 +391,7 @@ export default function Comparison() {
             <button
               onClick={() => run()}
               disabled={loading}
-              className="ml-auto px-5 py-1.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-sm rounded transition-colors font-medium"
+              className="ml-auto px-5 py-1.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-sm rounded-lg transition-colors font-medium"
             >
               {loading ? '加载中…' : '对比'}
             </button>
@@ -411,12 +414,12 @@ export default function Comparison() {
       {/* 图表 */}
       {result?.series?.length > 0 && (
         <>
-          <div className="bg-slate-800 rounded-lg p-4 border border-slate-700">
+          <div className="bg-slate-800 rounded-xl p-4 border border-slate-700">
             <div className="flex items-baseline justify-between mb-3">
               <div className="text-sm font-medium text-slate-300">累计收益对比</div>
-              <div className="text-xs text-slate-500">
+              <div className="text-xs text-slate-400">
                 {result.start_date} — {result.end_date}
-                <span className="ml-2 text-slate-600">（基准价取所选起始日前最近交易日收盘）</span>
+                <span className="ml-2 text-slate-400">（基准价取所选起始日前最近交易日收盘）</span>
               </div>
             </div>
             {/* 若某标的数据起点晚于所选起始，说明该标的数据不足以追溯 */}
@@ -426,7 +429,7 @@ export default function Comparison() {
                 .map((s: any) => `${s.symbol}（最早 ${s.data_start}）`)
               if (!limited.length) return null
               return (
-                <div className="mb-3 text-xs text-yellow-500/80 bg-yellow-900/10 border border-yellow-700/30 rounded px-3 py-1.5">
+                <div className="mb-3 text-xs text-amber-300 bg-amber-900/30 border border-amber-800/70 rounded-lg px-3 py-1.5">
                   ⚠ 对比区间受以下标的数据起点限制，无法追溯至所选起始日：{limited.join('、')}
                 </div>
               )
@@ -435,7 +438,7 @@ export default function Comparison() {
           </div>
 
           {/* 指标表 */}
-          <div className="bg-slate-800 rounded-lg p-4 border border-slate-700">
+          <div className="bg-slate-800 rounded-xl p-4 border border-slate-700">
             <div className="text-sm font-medium text-slate-300 mb-3">业绩指标对比</div>
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
@@ -483,8 +486,8 @@ export default function Comparison() {
                         <td className="text-right py-2 px-4 font-mono text-red-400">
                           {pct(m.max_drawdown)}
                         </td>
-                        <td className={`text-right py-2 px-4 font-mono ${m.sharpe >= 1 ? 'text-emerald-400' : m.sharpe >= 0 ? 'text-slate-300' : 'text-red-400'}`}>
-                          {m.sharpe.toFixed(2)}
+                        <td className={`text-right py-2 px-4 font-mono ${Number(m.sharpe) >= 1 ? 'text-emerald-400' : Number(m.sharpe) >= 0 ? 'text-slate-300' : 'text-red-400'}`}>
+                          {Number.isFinite(m.sharpe) ? m.sharpe.toFixed(2) : '—'}
                         </td>
                         <td className="text-right py-2 px-4 font-mono text-slate-300">
                           {pct(m.volatility)}
@@ -499,7 +502,7 @@ export default function Comparison() {
 
           {/* 相关系数矩阵 */}
           {result.corr_matrix && (
-            <div className="bg-slate-800 rounded-lg p-4 border border-slate-700">
+            <div className="bg-slate-800 rounded-xl p-4 border border-slate-700">
               <CorrMatrix matrix={result.corr_matrix} />
             </div>
           )}

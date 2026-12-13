@@ -126,8 +126,8 @@ def _get_holdings() -> tuple[list[str], dict[str, float], str]:
     """返回 (symbols, weights_by_mv, source)。
     仅读取本地模拟盘当前持仓（按市值权重）；空仓直接返回 none，不再用无关池充数。"""
     try:
-        from web.services.paper_portfolio_svc import get_paper_holdings_for_risk
-        syms, weights = get_paper_holdings_for_risk()
+        from web.services.lab_svc import get_primary_holdings_for_risk
+        syms, weights = get_primary_holdings_for_risk('us')
         if syms:
             return syms, weights, 'paper'
     except Exception:

@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import ReactECharts from 'echarts-for-react'
 import { getLeverageDashboard } from '../api/client'
+import { useChartTheme } from '../hooks/useChartTheme'
 import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import SymbolLink from '../components/SymbolLink'
 
@@ -312,13 +313,14 @@ function MarketCard({ data }: { data: MarketAggregate }) {
 }
 
 function HistoryCard({ history }: { history: NonNullable<LeverageDashboard['history']> }) {
+  const ct = useChartTheme()
   const shown = history.slice(-120)
   const option = {
     backgroundColor: 'transparent',
     grid: { left: 42, right: 44, top: 30, bottom: 34 },
     legend: {
       top: 0,
-      textStyle: { color: '#94a3b8', fontSize: 10 },
+      textStyle: { color: ct.axis, fontSize: 10 },
       data: ['Unwind Trigger', 'Crowding', '账户缓冲', '有效杠杆'],
     },
     tooltip: { trigger: 'axis' },
@@ -327,42 +329,42 @@ function HistoryCard({ history }: { history: NonNullable<LeverageDashboard['hist
       data: shown.map(p => new Date(p.generated_at).toLocaleString('zh-CN', {
         timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
       })),
-      axisLabel: { color: '#64748b', fontSize: 9, hideOverlap: true },
-      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: ct.axis, fontSize: 9, hideOverlap: true },
+      axisLine: { lineStyle: { color: ct.border } },
     },
     yAxis: [
       {
         type: 'value', min: 0, max: 100,
-        axisLabel: { color: '#64748b', fontSize: 9, formatter: '{value}' },
-        splitLine: { lineStyle: { color: '#33415555' } },
+        axisLabel: { color: ct.axis, fontSize: 9, formatter: '{value}' },
+        splitLine: { lineStyle: { color: ct.grid } },
       },
       {
         type: 'value', min: 0, max: (value: { max: number }) => Math.max(2, Math.ceil(value.max * 1.15)),
-        axisLabel: { color: '#64748b', fontSize: 9, formatter: '{value}×' },
+        axisLabel: { color: ct.axis, fontSize: 9, formatter: '{value}×' },
         splitLine: { show: false },
       },
     ],
     series: [
       {
         name: 'Unwind Trigger', type: 'line', showSymbol: false, connectNulls: true,
-        data: shown.map(p => p.trigger_score), lineStyle: { color: '#f87171', width: 2 },
+        data: shown.map(p => p.trigger_score), lineStyle: { color: ct.isLight ? '#dc2626' : '#f87171', width: 2 },
         markLine: {
-          symbol: 'none', label: { color: '#94a3b8', fontSize: 9 },
-          lineStyle: { type: 'dashed', color: '#64748b66' },
+          symbol: 'none', label: { color: ct.axis, fontSize: 9 },
+          lineStyle: { type: 'dashed', color: ct.border },
           data: [{ yAxis: 35, name: '升温' }, { yAxis: 65, name: '高压' }],
         },
       },
       {
         name: 'Crowding', type: 'line', showSymbol: false, connectNulls: true,
-        data: shown.map(p => p.crowding_score), lineStyle: { color: '#a78bfa', width: 1.5 },
+        data: shown.map(p => p.crowding_score), lineStyle: { color: ct.isLight ? '#7c3aed' : '#a78bfa', width: 1.5 },
       },
       {
         name: '账户缓冲', type: 'line', showSymbol: false, connectNulls: true,
-        data: shown.map(p => p.margin_cushion_pct), lineStyle: { color: '#38bdf8', width: 1.5 },
+        data: shown.map(p => p.margin_cushion_pct), lineStyle: { color: ct.isLight ? '#0284c7' : '#38bdf8', width: 1.5 },
       },
       {
         name: '有效杠杆', type: 'line', yAxisIndex: 1, showSymbol: false, connectNulls: true,
-        data: shown.map(p => p.effective_leverage), lineStyle: { color: '#facc15', width: 1.5 },
+        data: shown.map(p => p.effective_leverage), lineStyle: { color: ct.isLight ? '#ca8a04' : '#facc15', width: 1.5 },
       },
     ],
   }
@@ -491,6 +493,7 @@ function InterpretationCard({ data }: { data: LeverageDashboard }) {
 }
 
 function FundingCard({ data }: { data: FundingData }) {
+  const ct = useChartTheme()
   if (!data.available) {
     return (
       <div className="rounded-xl border border-slate-700 bg-slate-800/70 p-4 min-h-[260px]">
@@ -520,25 +523,25 @@ function FundingCard({ data }: { data: FundingData }) {
     xAxis: {
       type: 'category',
       data: history.map(p => p.date.slice(0, 7)),
-      axisLabel: { color: '#64748b', fontSize: 10, showMaxLabel: true },
-      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: ct.axis, fontSize: 10, showMaxLabel: true },
+      axisLine: { lineStyle: { color: ct.border } },
     },
     yAxis: {
       type: 'value',
       scale: true,
       axisLabel: {
-        color: '#64748b', fontSize: 10,
+        color: ct.axis, fontSize: 10,
         formatter: (v: number) => `$${(v / 1_000).toFixed(0)}B`,
       },
-      splitLine: { lineStyle: { color: '#33415555' } },
+      splitLine: { lineStyle: { color: ct.grid } },
     },
     series: [{
       type: 'line',
       smooth: true,
       symbol: 'none',
       data: history.map(p => p.debit_usd_m),
-      lineStyle: { color: '#38bdf8', width: 2 },
-      areaStyle: { color: 'rgba(56,189,248,.08)' },
+      lineStyle: { color: ct.isLight ? '#0284c7' : '#38bdf8', width: 2 },
+      areaStyle: { color: ct.isLight ? 'rgba(2,132,199,.10)' : 'rgba(56,189,248,.08)' },
     }],
   }
 

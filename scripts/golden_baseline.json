@@ -1,20 +1,58 @@
 {
-  "period": {"start": "2020-01-01", "end": "2024-12-31"},
+  "period": {
+    "start": "2020-01-01",
+    "end": "2024-12-31"
+  },
   "universe": "sp500",
-  "computed": false,
+  "computed": true,
   "metrics": {
-    "sharpe": null,
-    "total_return": null,
-    "annualized_return": null,
-    "max_drawdown": null,
-    "win_rate": null
+    "sharpe": 0.9057,
+    "total_return": 1.898472,
+    "annualized_return": 0.237183,
+    "max_drawdown": -0.270222,
+    "win_rate": 0.5631
   },
   "yearly": {
-    "2020": {"sharpe": null, "total_return": null, "annualized_return": null, "max_drawdown": null, "win_rate": null, "computed": false},
-    "2021": {"sharpe": null, "total_return": null, "annualized_return": null, "max_drawdown": null, "win_rate": null, "computed": false},
-    "2022": {"sharpe": -0.17, "total_return": -0.044, "annualized_return": null, "max_drawdown": null, "win_rate": null, "computed": false},
-    "2023": {"sharpe": 0.88,  "total_return": 0.183,  "annualized_return": null, "max_drawdown": null, "win_rate": null, "computed": false},
-    "2024": {"sharpe": 3.21,  "total_return": 0.657,  "annualized_return": null, "max_drawdown": null, "win_rate": null, "computed": false}
+    "2020": {
+      "sharpe": 1.1083,
+      "total_return": 0.473993,
+      "annualized_return": 0.475565,
+      "max_drawdown": -0.183518,
+      "win_rate": 0.6421,
+      "computed": true
+    },
+    "2021": {
+      "sharpe": 0.8208,
+      "total_return": 0.224786,
+      "annualized_return": 0.227541,
+      "max_drawdown": -0.093472,
+      "win_rate": 0.6121,
+      "computed": true
+    },
+    "2022": {
+      "sharpe": -0.6776,
+      "total_return": -0.156736,
+      "annualized_return": -0.158328,
+      "max_drawdown": -0.219186,
+      "win_rate": 0.4659,
+      "computed": true
+    },
+    "2023": {
+      "sharpe": 1.3902,
+      "total_return": 0.534395,
+      "annualized_return": 0.543547,
+      "max_drawdown": -0.172202,
+      "win_rate": 0.5377,
+      "computed": true
+    },
+    "2024": {
+      "sharpe": 0.558,
+      "total_return": 0.152703,
+      "annualized_return": 0.153153,
+      "max_drawdown": -0.172093,
+      "win_rate": 0.6036,
+      "computed": true
+    }
   },
   "regression_threshold": 0.05
 }

@@ -53,7 +53,7 @@ def _extract_metrics(result: dict) -> dict:
 
 def run_one(start: str, end: str, universe: str, label: str) -> dict:
     """运行单次回测并返回指标 dict。"""
-    from tests.backtest_rs import run_backtest
+    from core.us_backtest import run_backtest
     print(f"  正在跑回测：{label}  {start} → {end}  universe={universe}")
     result = run_backtest(start=start, end=end, universe=universe)
     metrics = _extract_metrics(result)

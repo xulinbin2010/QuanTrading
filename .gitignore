@@ -18,9 +18,15 @@ venv/
 data/*
 logs/
 
-# 用户手动维护的配置数据(跨电脑同步)
-!data/ai_universe.json
-!data/astock_themes.json
+# AI / 工具本地目录与测试缓存
+.codex/
+.cursor/
+.opencode/
+.pi/
+.ok/
+.pytest_cache/
+.ruff_cache/
+web_session.log
 
 # IDE
 .idea/

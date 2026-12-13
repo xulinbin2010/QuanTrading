@@ -242,6 +242,23 @@ class LeverageMonitorServiceTest(unittest.TestCase):
         self.assertEqual(rows[-1]["debit_usd_m"], 1_502_072)
         self.assertEqual(rows[-1]["margin_credit_usd_m"], 223_412)
 
+    def test_cold_start_empty_placeholder_dashboard_does_not_crash(self):
+        from unittest.mock import patch
+        from web.services import leverage_monitor_svc as svc
+
+        with patch.object(svc, "_read_disk_cache", return_value=None), \
+             patch.object(svc, "_disk_mtime", return_value=0.0), \
+             patch.object(svc, "_history_read", return_value=[]), \
+             patch.object(svc, "_load_personal_snapshot", return_value={"available": False}):
+            orig_mem = svc._MEM_CACHE
+            svc._MEM_CACHE = None
+            try:
+                dash = svc.get_dashboard(force=False)
+            finally:
+                svc._MEM_CACHE = orig_mem
+        self.assertEqual(dash["market_data_quality"], "uninitialized")
+        self.assertEqual(dash["history"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

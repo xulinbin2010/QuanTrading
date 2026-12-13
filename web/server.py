@@ -29,7 +29,7 @@ os.makedirs(_LOG_DIR, exist_ok=True)
 # 若不去重，root 会挂上两个相同的文件 handler，导致每行日志写两遍（看起来像任务双跑）。
 # 用 tag 标记，root 上已存在则跳过。
 _QT_LOG_TAG = 'quantrading_server_file'
-logging.root.setLevel(logging.DEBUG)
+logging.root.setLevel(logging.INFO)
 if not any(getattr(h, '_qt_tag', None) == _QT_LOG_TAG for h in logging.root.handlers):
     _file_handler = TimedRotatingFileHandler(
         _LOG_FILE, when='midnight', backupCount=30, encoding='utf-8'
@@ -38,7 +38,7 @@ if not any(getattr(h, '_qt_tag', None) == _QT_LOG_TAG for h in logging.root.hand
         '%(asctime)s | %(levelname)-5s | %(name)s | %(message)s',
         datefmt='%Y-%m-%d %H:%M:%S',
     ))
-    _file_handler.setLevel(logging.DEBUG)
+    _file_handler.setLevel(logging.INFO)
     _file_handler._qt_tag = _QT_LOG_TAG   # type: ignore[attr-defined]
     # root logger 兜底：propagate=True 的模块都会写入 server.log
     logging.root.addHandler(_file_handler)
@@ -49,7 +49,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from contextlib import asynccontextmanager
 
-from web.api.paper_portfolio import router as paper_portfolio_router
+from web.api.lab             import router as lab_router
 from web.api.factors         import router as factors_router
 from web.api.backtest        import router as backtest_router
 from web.api.scheduler       import router as scheduler_router
@@ -100,7 +100,7 @@ app.add_middleware(
 )
 
 # API 路由
-app.include_router(paper_portfolio_router)
+app.include_router(lab_router)
 app.include_router(factors_router)
 app.include_router(backtest_router)
 app.include_router(scheduler_router)
@@ -122,14 +122,18 @@ _dist = os.path.join(os.path.dirname(__file__), 'frontend', 'dist')
 if os.path.isdir(_dist):
     app.mount('/assets', StaticFiles(directory=os.path.join(_dist, 'assets')), name='assets')
 
+    from pathlib import Path
+    _dist_resolved = Path(_dist).resolve()
+
     @app.get('/{full_path:path}', include_in_schema=False)
     def spa_fallback(full_path: str):
         """dist 根目录下的静态文件直接返回，其余返回 index.html（SPA 路由）"""
         if full_path == 'api' or full_path.startswith('api/'):
             raise HTTPException(status_code=404, detail=f'API endpoint not found: /{full_path}')
-        candidate = os.path.join(_dist, full_path)
-        if full_path and os.path.isfile(candidate):
-            return FileResponse(candidate)
+        if full_path:
+            candidate = (_dist_resolved / full_path).resolve()
+            if candidate.is_relative_to(_dist_resolved) and candidate.is_file():
+                return FileResponse(str(candidate))
         return FileResponse(os.path.join(_dist, 'index.html'))
 
 

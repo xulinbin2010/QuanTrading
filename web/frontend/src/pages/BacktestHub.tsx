@@ -33,15 +33,19 @@ export default function BacktestHub() {
   }
 
   return (
-    <div className="space-y-3">
-      {/* Tab 栏 */}
-      <div className="flex gap-0 border-b border-slate-700">
+    <div className="space-y-4">
+      {/* 顶层胶囊 Tab 栏（对齐 A 股量化页） */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-700 pb-3">
         {TABS.map(t => (
-          <button key={t.key} onClick={() => setTab(t.key)}
-            className={`px-4 py-2 text-sm border-b-2 transition-colors ${
+          <button
+            key={t.key}
+            onClick={() => setTab(t.key)}
+            className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
               tab === t.key
-                ? 'border-blue-500 text-white font-medium'
-                : 'border-transparent text-slate-400 hover:text-slate-200'}`}>
+                ? 'bg-blue-600 text-white'
+                : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700'
+            }`}
+          >
             <span className="mr-1.5">{t.icon}</span>{t.label}
           </button>
         ))}

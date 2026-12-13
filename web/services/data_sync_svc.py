@@ -55,9 +55,9 @@ def _save_unfillable_for_date(target_date: str | None, symbols: set[str]) -> Non
     if not target_date:
         return
     try:
-        _UNFILLABLE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        from core.io_utils import atomic_write_json
         payload = {'target_date': target_date, 'symbols': sorted(symbols)}
-        _UNFILLABLE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        atomic_write_json(_UNFILLABLE_FILE, payload, indent=2)
     except Exception:
         pass
 

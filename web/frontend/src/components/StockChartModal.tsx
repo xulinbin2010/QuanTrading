@@ -6,38 +6,9 @@ import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import ReactECharts from 'echarts-for-react'
 import { getCnStockDetail, getStockDetail, getStockNews } from '../api/client'
-
-// ── 内嵌辅助组件（与 MarketScan 同源）────────────────────────
-
-function BoolIcon({ v }: { v: boolean }) {
-  return v ? <span className="text-green-400">✓</span> : <span className="text-slate-600">✗</span>
-}
-
-function RsBar({ v }: { v: number }) {
-  const pct = Math.min(Math.max((v + 0.5) / 1 * 100, 0), 100)
-  const color = v > 0.1 ? '#22c55e' : v > 0 ? '#86efac' : v > -0.1 ? '#fca5a5' : '#ef4444'
-  return (
-    <div className="flex items-center gap-1.5">
-      <div className="w-16 h-1.5 bg-slate-700 rounded-full overflow-hidden">
-        <div className="h-full rounded-full" style={{ width: `${pct}%`, backgroundColor: color }} />
-      </div>
-      <span className="text-xs font-mono" style={{ color }}>{(v * 100).toFixed(1)}%</span>
-    </div>
-  )
-}
-
-function FmtPct({ v, decimals = 1 }: { v: number | null | undefined; decimals?: number }) {
-  const n = typeof v === 'number' ? v : (v != null ? Number(v) : NaN)
-  if (!Number.isFinite(n)) return <span className="text-slate-600">-</span>
-  const color = n > 0 ? 'text-green-400' : n < 0 ? 'text-red-400' : 'text-slate-400'
-  return <span className={`font-mono text-xs ${color}`}>{(n * 100).toFixed(decimals)}%</span>
-}
-
-function FmtNum({ v, decimals = 1, suffix = '' }: { v: number | null | undefined; decimals?: number; suffix?: string }) {
-  const n = typeof v === 'number' ? v : (v != null ? Number(v) : NaN)
-  if (!Number.isFinite(n)) return <span className="text-slate-600">-</span>
-  return <span className="font-mono text-xs text-slate-300">{n.toFixed(decimals)}{suffix}</span>
-}
+import { queryKeys } from '../api/queryKeys'
+import { useChartTheme } from '../hooks/useChartTheme'
+import { BoolIcon, FmtNum, FmtPct, RsBar } from './DataCells'
 
 // ── 主组件 ──────────────────────────────────────────────────
 
@@ -53,33 +24,27 @@ export default function StockChartModal({ symbol, onClose }: {
   }, [symbol])
 
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['stock-detail', symbol, years, isCnStock ? 'cn' : 'us'],
+    queryKey: queryKeys.stock.detail(symbol, years, isCnStock ? 'cn' : 'us'),
     queryFn: () => isCnStock ? getCnStockDetail(symbol, { years }) : getStockDetail(symbol, { years }),
   })
 
   // modal 一打开就预取（不等切 tab）：看 K 线那几秒后台拉完，点「分析师 & 公告」基本秒开
   const { data: newsData, isLoading: newsLoading } = useQuery({
-    queryKey: ['stock-news', symbol],
+    queryKey: queryKeys.stock.news(symbol),
     queryFn: () => getStockNews(symbol),
     enabled: !isCnStock,
     staleTime: 2 * 60 * 60 * 1000,
   })
 
-  const [theme, setTheme] = useState(() => document.documentElement.className)
-  useEffect(() => {
-    const root = document.documentElement
-    const observer = new MutationObserver(() => setTheme(root.className))
-    observer.observe(root, { attributes: true, attributeFilter: ['class'] })
-    return () => observer.disconnect()
-  }, [])
+  const ct = useChartTheme()
   const chartColors = useMemo(() => {
     const palette = getComputedStyle(document.documentElement)
     return {
-      axis: palette.getPropertyValue('--color-slate-400').trim(),
-      grid: palette.getPropertyValue('--color-slate-700').trim(),
-      track: palette.getPropertyValue('--color-slate-600').trim(),
+      axis: ct.axis,
+      grid: palette.getPropertyValue('--color-slate-700').trim() || ct.grid,
+      track: ct.border,
     }
-  }, [theme])
+  }, [ct])
 
   const klineOption = useMemo(() => data ? {
     backgroundColor: 'transparent',

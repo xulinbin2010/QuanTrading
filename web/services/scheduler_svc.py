@@ -100,6 +100,7 @@ DEFAULT_TASKS = [
         'cron_expr': '0 7 * * 2-6',    # 北京 周二至六 07:00（美股收盘后 2~3 小时，避开盘后脏 K 线窗口）
         'enabled':  False,
         'category': 'data',
+        'market':   'us',
         'description': '增量补齐 SP500+NDX 及关键宽基指数与行业 ETF 日线 K 线，并对照 SPY 日历修复中间缺失交易日空洞；服务停开多日后手动点击即可一次补全。',
     },
     {
@@ -109,6 +110,7 @@ DEFAULT_TASKS = [
         'cron_expr': '10 7 * * 2-6',   # 北京 周二至六 07:10（紧随 07:00 美股行情补齐之后）
         'enabled':  False,
         'category': 'data',
+        'market':   'us',
         'description': '预计算风险温度计（VIX 期限结构 / 市场广度 / 龙头 RS）与美股杠杆压力快照并落盘，让「风险监控」页面打开即秒开（FINRA 月度融资数据默认 7 天缓存）。',
     },
     {
@@ -118,6 +120,7 @@ DEFAULT_TASKS = [
         'cron_expr': '0 8-17 * * 2-6', # 北京 周二至六 08:00-17:00 每小时 1 次（非正盘共 10 次）
         'enabled':  False,
         'category': 'data',
+        'market':   'us',
         'description': '美股非正盘时段每小时分批补齐罗素 2000（每次最多 220 只活跃股、跳过超 30 天停牌/退市股），10 轮覆盖全池并规避上游限流；补齐后剩余整点自动零网络跳过。',
     },
     {
@@ -127,16 +130,18 @@ DEFAULT_TASKS = [
         'cron_expr': '35 15 * * 1-5',  # 北京 周一至五 15:35（A股收盘后）
         'enabled':  False,
         'category': 'data',
+        'market':   'cn',
         'description': '按最近已收盘交易日增量同步沪深主板、创业板、科创板及基准指数（HS300/CYB/KC50）前复权日线，自动补齐丢失交易日并记忆历史停牌日。',
     },
     {
         'task_id':  'cn_paper_trader',
-        'name':     'A股模拟盘（收盘后自动调仓）',
-        'command':  f'{PYTHON} -m web.services.cn_paper_portfolio_svc --step --no-update',
+        'name':     'A股模拟盘（收盘后自动推进）',
+        'command':  f'{PYTHON} -m web.services.lab_svc --step --market cn --no-update',
         'cron_expr': '50 15 * * 1-5',  # 北京 周一至五 15:50（紧随 15:35 A股行情补齐之后）
         'enabled':  True,
         'category': 'strategy',
-        'description': '复用本地最新 A 股行情推进 A 股模拟盘至最新交易日，严格模拟 T+1、涨跌停、整手与税费，更新持仓、成交与净值快照。',
+        'market':   'cn',
+        'description': '复用本地最新 A 股行情推进所有运行中 A 股模拟盘组合至最新交易日，严格模拟 T+1、涨跌停、整手与税费，更新持仓、成交与净值快照。',
     },
     {
         'task_id':  'data_health_check',
@@ -145,16 +150,18 @@ DEFAULT_TASKS = [
         'cron_expr': '30 7 * * 6',     # 北京 每周六 07:30（全库深度巡检修复）
         'enabled':  False,
         'category': 'data',
+        'market':   'us',
         'description': '每周全库扫描本地缓存（历史缺失、拆股/复权价格偏移、数据空洞与异常 Parquet），自动重建修复并清理陈旧 pkl 缓存。',
     },
     {
         'task_id':  'paper_trader',
-        'name':     '本地模拟盘（收盘后自动调仓）',
-        'command':  f'{PYTHON} -m web.services.paper_portfolio_svc --step --no-update',
+        'name':     '美股模拟盘（收盘后自动推进）',
+        'command':  f'{PYTHON} -m web.services.lab_svc --step --market us --no-update',
         'cron_expr': '15 7 * * 2-6',   # 北京 周二至六 07:15（紧随 07:00 美股行情补齐之后）
         'enabled':  False,
         'category': 'strategy',
-        'description': '复用本地最新美股行情推进模拟盘至最新交易日，更新持仓、成交与净值快照（不再重复联网拉取）。',
+        'market':   'us',
+        'description': '复用本地最新美股行情推进所有运行中美股模拟盘组合至最新交易日，更新持仓、成交与净值快照（不再重复联网拉取）。',
     },
     {
         'task_id':  'log_cleanup',
@@ -163,12 +170,51 @@ DEFAULT_TASKS = [
         'cron_expr': '0 5 * * *',      # 北京 每天 05:00（低活跃时段）
         'enabled':  False,
         'category': 'maintenance',
+        'market':   'common',
         'description': '删除 logs/ 下超过 3 天的过期日志文件及 task_runs 执行记录（自动保护 trading.log、server.log 及运行中任务）。',
     },
 ]
 
 _DEFAULT_META: dict[str, dict] = {t['task_id']: t for t in DEFAULT_TASKS}
-DATA_TASK_IDS: tuple[str, ...] = ('data_update', 'russell2000_data_update', 'cn_data_update', 'data_health_check')
+US_DATA_TASK_IDS: tuple[str, ...] = ('data_update', 'russell2000_data_update', 'data_health_check')
+CN_DATA_TASK_IDS: tuple[str, ...] = ('cn_data_update',)
+DATA_TASK_IDS: tuple[str, ...] = US_DATA_TASK_IDS + CN_DATA_TASK_IDS
+VALID_MARKETS: tuple[str, ...] = ('us', 'cn')
+VALID_TASK_MARKETS: tuple[str, ...] = ('us', 'cn', 'common')
+
+
+def _normalize_market_filter(market: str | None) -> str | None:
+    if market is None or str(market).strip() == '':
+        return None
+    m = str(market).strip().lower()
+    if m not in VALID_MARKETS:
+        raise ValueError(f"不支持的市场标识：{market}（可选：us / cn）")
+    return m
+
+
+def _normalize_task_market(market: str | None) -> str | None:
+    if market is None or str(market).strip() == '':
+        return None
+    m = str(market).strip().lower()
+    if m not in VALID_TASK_MARKETS:
+        raise ValueError(f"不支持的任务归属市场：{market}（可选：us / cn / common）")
+    return m
+
+
+def _infer_task_market(task_id: str, command: str = '', stored_market: str | None = None) -> str:
+    meta = _DEFAULT_META.get(task_id)
+    if meta and meta.get('market') in VALID_TASK_MARKETS:
+        return meta['market']
+    sm = (stored_market or '').strip().lower()
+    if sm in VALID_TASK_MARKETS:
+        return sm
+    tid = task_id.lower()
+    cmd = (command or '').lower()
+    if tid.startswith('cn_') or 'cn_data_store' in cmd or '--market cn' in cmd:
+        return 'cn'
+    if 'data_store' in cmd or 'data_health' in cmd or 'risk_svc' in cmd or '--market us' in cmd:
+        return 'us'
+    return 'common'
 
 # 旧默认命令参数 → 自动升级到最新默认命令与名称（仅命中未被用户自定义修改过的旧默认参数）
 _LEGACY_DEFAULT_ARGS: dict[str, list[list[str]]] = {
@@ -181,6 +227,11 @@ _LEGACY_DEFAULT_ARGS: dict[str, list[list[str]]] = {
     ],
     'paper_trader': [
         ['-m', 'web.services.paper_portfolio_svc', '--step'],
+        ['-m', 'web.services.paper_portfolio_svc', '--step', '--no-update'],
+    ],
+    'cn_paper_trader': [
+        ['-m', 'web.services.cn_paper_portfolio_svc', '--step', '--no-update'],
+        ['-m', 'web.services.cn_paper_portfolio_svc', '--step'],
     ],
 }
 
@@ -225,6 +276,8 @@ _LEGACY_DEFAULT_NAMES: dict[str, set[str]] = {
     'cn_data_update': {'A股分板块行情更新（主板/创业板/科创板）'},
     'data_health_check': {'数据健康检查与修复', '美股数据健康检查与修复'},
     'log_cleanup': {'日志清理（删除3天前日志+执行记录）', '数据清理（日志3天+订单30天）'},
+    'paper_trader': {'本地模拟盘（收盘后自动调仓）', '美股策略实验室（收盘后自动推进）'},
+    'cn_paper_trader': {'A股模拟盘（收盘后自动调仓）', 'A股策略实验室（收盘后自动推进）'},
 }
 
 
@@ -307,6 +360,18 @@ class SchedulerService:
                 self.scheduler.shutdown(wait=False)
         except Exception:
             pass
+        # 优雅终止本进程启动的所有活跃任务子进程组
+        with self._lock:
+            procs = list(self._active_procs.values())
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
         # 释放单实例锁
         if self._lock_fp is not None:
             try:
@@ -332,16 +397,19 @@ class SchedulerService:
                     command=t['command'],
                     cron_expr=t['cron_expr'],
                     enabled=t['enabled'],
+                    market=t['market'],
                 )
             else:
                 old_name = existing[tid][1]
                 old_command = existing[tid][2]
                 old_cron = existing[tid][3]
                 old_enabled = existing[tid][4]
+                old_market = existing[tid][7] if len(existing[tid]) > 7 else ''
 
                 next_name = old_name
                 next_command = old_command
                 next_cron = old_cron
+                next_market = t['market']
 
                 # 1. 命令升级（仅升级未被用户魔改的旧默认命令或旧 runner）
                 if (_command_python_args(old_command) in _LEGACY_DEFAULT_ARGS.get(tid, [])
@@ -357,13 +425,14 @@ class SchedulerService:
                 if old_name in _LEGACY_DEFAULT_NAMES.get(tid, set()):
                     next_name = t['name']
 
-                if (next_name, next_command, next_cron) != (old_name, old_command, old_cron):
+                if (next_name, next_command, next_cron, next_market) != (old_name, old_command, old_cron, old_market):
                     db.upsert_task(
                         task_id=tid,
                         name=next_name,
                         command=next_command,
                         cron_expr=next_cron,
                         enabled=old_enabled,
+                        market=next_market,
                     )
 
         # 用户在 UI 中创建的自定义任务也不能继续依赖已失效的 .venv runner。
@@ -390,17 +459,15 @@ class SchedulerService:
             if enabled:
                 self._add_job(task_id, command, cron_expr)
 
-    def _add_job(self, task_id: str, command: str, cron_expr: str):
-        parts = cron_expr.split()
-        if len(parts) != 5:
-            return
-        mn, hr, dm, mo, dw = parts
+    def _build_cron_trigger(self, task_id: str, cron_expr: str) -> CronTrigger:
         tz = 'America/New_York' if task_id in NY_TASKS else 'Asia/Shanghai'
-        trigger = CronTrigger(
-            minute=mn, hour=hr, day=dm, month=mo,
-            day_of_week=re.sub(r'\d+', lambda m: str((int(m.group()) - 1) % 7), dw) if dw != '*' else dw,
-            timezone=tz,
-        )
+        return build_cron_trigger(cron_expr, tz=tz)
+
+    def _add_job(self, task_id: str, command: str, cron_expr: str):
+        try:
+            trigger = self._build_cron_trigger(task_id, cron_expr)
+        except ValueError:
+            return
         self.scheduler.add_job(
             func=self._execute_task,
             trigger=trigger,
@@ -413,13 +480,13 @@ class SchedulerService:
         """子进程执行完数据/扫描类任务后，同步失效 Web 主进程内存缓存，避免页面仍读到旧结果。"""
         try:
             if task_id in ('data_update', 'russell2000_data_update', 'data_health_check'):
-                from web.services import factor_svc, paper_portfolio_svc, risk_svc
+                from web.services import factor_svc, lab_svc, risk_svc
                 factor_svc.invalidate_cache()
                 risk_svc.invalidate_cache()
-                paper_portfolio_svc.invalidate_preview_cache()
+                lab_svc.invalidate_cache()
             elif task_id == 'paper_trader':
-                from web.services import paper_portfolio_svc
-                paper_portfolio_svc.invalidate_preview_cache()
+                from web.services import lab_svc
+                lab_svc.invalidate_cache()
             elif task_id == 'risk_snapshot':
                 from web.services import leverage_monitor_svc, risk_svc
                 risk_svc.invalidate_cache()
@@ -430,9 +497,9 @@ class SchedulerService:
                 with factor_svc._scan_lock:
                     factor_svc._scan_cache.clear()
             elif task_id in ('cn_data_update', 'cn_paper_trader'):
-                from web.services import cn_paper_portfolio_svc, cn_scan_svc
+                from web.services import cn_scan_svc, lab_svc
                 cn_scan_svc.invalidate_cn_scan_cache()
-                cn_paper_portfolio_svc.invalidate_summary_cache()
+                lab_svc.invalidate_cache()
         except Exception:
             pass
 
@@ -450,6 +517,7 @@ class SchedulerService:
                         "[scheduler] 任务 %s 已在运行中（run_id=%s），跳过本次重复触发",
                         task_id, self._active_tasks[task_id],
                     )
+                    db.close()
                     return
                 run_id = db.start_task_run(task_id)
                 self._active_tasks[task_id] = run_id
@@ -457,6 +525,31 @@ class SchedulerService:
         log_lines: list[str] = []
         exit_code = -1
         proc: subprocess.Popen | None = None
+        timed_out = threading.Event()
+        watchdog: threading.Timer | None = None
+
+        def _kill_on_timeout():
+            timed_out.set()
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                # 宽限 5 秒后强杀，确保关闭 stdout 解除主循环阻塞
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+
         try:
             proc = subprocess.Popen(
                 command,
@@ -469,6 +562,9 @@ class SchedulerService:
             )
             with self._lock:
                 self._active_procs[run_id] = proc
+            watchdog = threading.Timer(3600.0, _kill_on_timeout)
+            watchdog.daemon = True
+            watchdog.start()
             pending: list[str] = []
             assert proc.stdout is not None
             for line in proc.stdout:
@@ -479,23 +575,22 @@ class SchedulerService:
                     pending.clear()
             if pending:                          # 剩余不足 10 行
                 db.append_run_log(run_id, ''.join(pending))
-            proc.wait(timeout=3600)
-            exit_code = proc.returncode
+            proc.wait(timeout=30)
+            if timed_out.is_set():
+                log_lines.append("\n[SCHEDULER ERROR] 任务运行超过 60 分钟，已强制终止\n")
+                exit_code = -9
+            else:
+                exit_code = proc.returncode
         except subprocess.TimeoutExpired:
-            if proc is not None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+            _kill_on_timeout()
             log_lines.append("\n[SCHEDULER ERROR] 任务运行超过 60 分钟，已强制终止\n")
             exit_code = -9
         except Exception as e:
             log_lines.append(f"[SCHEDULER ERROR] {e}\n")
             exit_code = -1
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
             was_cancelled = False
             with self._lock:
                 self._active_procs.pop(run_id, None)
@@ -507,13 +602,17 @@ class SchedulerService:
             if was_cancelled:
                 log_lines.append("\n[CANCELLED] 任务已被用户手动终止\n")
                 exit_code = -15
-            db.finish_task_run(run_id, exit_code, ''.join(log_lines))
+            try:
+                db.finish_task_run(run_id, exit_code, ''.join(log_lines))
+            finally:
+                db.close()
             self._invalidate_web_caches_for_task(task_id)
 
     # ── 公开 API ────────────────────────────────────────────
 
-    def get_tasks(self) -> list[dict]:
+    def get_tasks(self, market: str | None = None) -> list[dict]:
         from zoneinfo import ZoneInfo
+        market_filter = _normalize_market_filter(market)
         db = self._get_db()
         rows = db.get_tasks()
         last_runs = db.get_last_runs_per_task()  # 单次批量查询，替代 N+1
@@ -522,7 +621,11 @@ class SchedulerService:
             active_snapshot = dict(self._active_tasks)
         result = []
         for row in rows:
-            task_id, name, command, cron_expr, enabled, created_at, updated_at = row
+            task_id, name, command, cron_expr, enabled, created_at, updated_at = row[:7]
+            stored_market = row[7] if len(row) > 7 else ''
+            task_market = _infer_task_market(task_id, command, stored_market)
+            if market_filter is not None and task_market not in (market_filter, 'common'):
+                continue
             job = self.scheduler.get_job(task_id)
             next_run = None
             if job and job.next_run_time:
@@ -547,6 +650,7 @@ class SchedulerService:
                 'last_run':       last_run,
                 'tz':             'America/New_York' if task_id in NY_TASKS else 'Asia/Shanghai',
                 'category':       meta.get('category', 'custom'),
+                'market':         task_market,
                 'description':    meta.get('description', ''),
                 'builtin':        task_id in _DEFAULT_META,
                 'is_running':     active_run_id is not None or (last_run is not None and last_run['status'] == 'running'),
@@ -555,9 +659,17 @@ class SchedulerService:
         return result
 
     def upsert_task(self, task_id: str, name: str, command: str,
-                    cron_expr: str, enabled: bool) -> dict:
+                    cron_expr: str, enabled: bool, market: str | None = None) -> dict:
+        norm_market = _normalize_task_market(market)
+        if task_id in _DEFAULT_META:
+            norm_market = _DEFAULT_META[task_id]['market']
+        # 写入 DB 前先校验 cron 表达式合法性
+        if cron_expr and cron_expr.strip():
+            self._build_cron_trigger(task_id, cron_expr)
+        elif enabled:
+            raise ValueError("启用定时任务时 cron 表达式不能为空")
         db = self._get_db()
-        db.upsert_task(task_id, name, command, cron_expr, enabled)
+        db.upsert_task(task_id, name, command, cron_expr, enabled, market=norm_market)
         if enabled:
             self._add_job(task_id, command, cron_expr)
         else:
@@ -617,25 +729,29 @@ class SchedulerService:
                     pass
         return {'task_id': task_id, 'status': 'cancelling', 'run_id': run_id}
 
-    def get_data_status(self) -> dict:
-        """纯本地秒级汇总美股核心池与 A 股三大板块的行情新鲜度及调度器运行状态。"""
-        from web.services import cn_sync_svc, data_sync_svc
+    def get_data_status(self, market: str | None = None) -> dict:
+        """纯本地秒级汇总行情新鲜度及数据任务运行状态。
+        支持按 market='us'|'cn' 按需隔离查询：查 A股时不碰美股数据，查美股时不碰 A股数据。"""
+        market_filter = _normalize_market_filter(market)
+        us = None
+        cn = None
 
-        us = data_sync_svc.get_data_freshness('sp500+ndx')
-        cn_boards = {
-            board: cn_sync_svc.get_cn_freshness(board)
-            for board in ('main', 'chinext', 'star')
-        }
-        with self._lock:
-            active_data = {
-                tid: rid for tid, rid in self._active_tasks.items()
-                if tid in DATA_TASK_IDS
+        if market_filter in (None, 'us'):
+            from web.services import data_sync_svc
+            us = data_sync_svc.get_data_freshness('sp500+ndx')
+
+        if market_filter in (None, 'cn'):
+            from web.services import cn_sync_svc
+            cn_boards = {
+                board: cn_sync_svc.get_cn_freshness(board)
+                for board in ('main', 'chinext', 'star')
             }
-        cn_needs_sync = any(bool(v.get('needs_sync')) for v in cn_boards.values())
-        cn_max_lag = max((int(v.get('lag_trading_days') or 0) for v in cn_boards.values() if v.get('needs_sync')), default=0)
-        return {
-            'us': us,
-            'cn': {
+            cn_needs_sync = any(bool(v.get('needs_sync')) for v in cn_boards.values())
+            cn_max_lag = max(
+                (int(v.get('lag_trading_days') or 0) for v in cn_boards.values() if v.get('needs_sync')),
+                default=0,
+            )
+            cn = {
                 'boards': cn_boards,
                 'needs_sync': cn_needs_sync,
                 'max_lag_trading_days': cn_max_lag,
@@ -643,13 +759,34 @@ class SchedulerService:
                 'total_missing': sum(int(v.get('missing_count') or 0) for v in cn_boards.values()),
                 'total_unfillable': sum(int(v.get('unfillable_count') or 0) for v in cn_boards.values()),
                 'total_long_stale': sum(int(v.get('long_stale_count') or 0) for v in cn_boards.values()),
-            },
+            }
+
+        allowed_data_ids = (
+            US_DATA_TASK_IDS if market_filter == 'us'
+            else CN_DATA_TASK_IDS if market_filter == 'cn'
+            else DATA_TASK_IDS
+        )
+        with self._lock:
+            active_data = {
+                tid: rid for tid, rid in self._active_tasks.items()
+                if tid in allowed_data_ids
+            }
+        return {
+            'us': us,
+            'cn': cn,
             'running_data_tasks': active_data,
         }
 
-    def get_runs(self, task_id: str = None, limit: int = 50) -> list[dict]:
+    def get_runs(self, task_id: str = None, limit: int = 50, market: str | None = None) -> list[dict]:
+        market_filter = _normalize_market_filter(market)
         db = self._get_db()
-        rows = db.get_task_runs(task_id=task_id, limit=limit)
+        allowed_task_ids: list[str] | None = None
+        if market_filter is not None:
+            allowed_task_ids = [
+                row[0] for row in db.get_tasks()
+                if _infer_task_market(row[0], row[2], row[7] if len(row) > 7 else '') in (market_filter, 'common')
+            ]
+        rows = db.get_task_runs(task_id=task_id, limit=limit, task_ids=allowed_task_ids)
         result = []
         for r in rows:
             # id, task_id, name, started_at, finished_at, status, exit_code, duration_s
@@ -670,6 +807,43 @@ class SchedulerService:
 
     def get_run_log(self, run_id: int) -> str:
         return self._get_db().get_run_log(run_id)
+
+
+def build_cron_trigger(cron_expr: str, tz: str = 'Asia/Shanghai') -> CronTrigger:
+    """将 5 字段 POSIX cron 表达式解析为 APScheduler CronTrigger（全站单一实现）。"""
+    parts = (cron_expr or '').strip().split()
+    if len(parts) != 5:
+        raise ValueError(f"无效的 cron 表达式（需 5 个字段）：{cron_expr}")
+    mn, hr, dm, mo, dw = parts
+    return CronTrigger(
+        minute=mn,
+        hour=hr,
+        day=dm,
+        month=mo,
+        day_of_week=re.sub(r'\d+', lambda m: str((int(m.group()) - 1) % 7), dw) if dw != '*' else dw,
+        timezone=tz,
+    )
+
+
+def preview_cron(expr: str, count: int = 5, tz: str = 'Asia/Shanghai') -> dict:
+    """返回 cron 表达式未来 N 次执行时间（按 tz 解析，统一换算成北京时间显示）。"""
+    from datetime import timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    try:
+        trigger = build_cron_trigger(expr, tz=tz)
+        cst = ZoneInfo('Asia/Shanghai')
+        t = datetime.now(tz=timezone.utc)
+        times: list[str] = []
+        for _ in range(count):
+            t = trigger.get_next_fire_time(None, t)
+            if t is None:
+                break
+            times.append(t.astimezone(cst).strftime('%Y-%m-%d %H:%M'))
+            t = t + timedelta(minutes=1)
+        return {'times': times}
+    except Exception as e:
+        return {'times': [], 'error': str(e)}
 
 
 # 全局单例

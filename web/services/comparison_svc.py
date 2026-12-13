@@ -59,7 +59,7 @@ def get_comparison(symbols: list[str], start: str, end: str | None = None) -> di
     try:
         # min_rows=2：放行次新股或较短区间对比
         # allow_stale=True：对比是研究视图，只要本地有历史就展示，不套用实盘退市过滤
-        data = store.get(symbols, start=fetch_start, end=end, min_rows=2, allow_stale=True)
+        data = store.get(symbols, start=fetch_start, end=end, min_rows=2, auto_update=False, allow_stale=True)
     except Exception as e:
         _logger.error(f'[ComparisonSvc] 获取数据失败: {e}')
         raise

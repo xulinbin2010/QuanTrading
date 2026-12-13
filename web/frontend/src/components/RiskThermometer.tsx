@@ -1,12 +1,12 @@
 import { useQuery } from '@tanstack/react-query'
 import ReactECharts from 'echarts-for-react'
 import { getRiskThermometer } from '../api/client'
+import { useChartTheme } from '../hooks/useChartTheme'
 import SymbolLink from './SymbolLink'
-
-const AX = '#94a3b8'   // slate-400
 
 /** 风险温度计：减仓预警块（VIX 期限结构 + 组合相关性），嵌在持仓总览页内 */
 export default function RiskThermometer() {
+  const ct = useChartTheme()
   const { data, isLoading } = useQuery({
     queryKey: ['risk-thermometer'],
     queryFn: () => getRiskThermometer(false),
@@ -39,24 +39,24 @@ export default function RiskThermometer() {
     xAxis: {
       type: 'category',
       data: (vix.history || []).map((h: any) => h.date),
-      axisLabel: { color: AX, fontSize: 10, showMaxLabel: true },
-      axisLine: { lineStyle: { color: '#475569' } },
+      axisLabel: { color: ct.axis, fontSize: 10, showMaxLabel: true },
+      axisLine: { lineStyle: { color: ct.border } },
     },
     yAxis: {
       type: 'value', scale: true,
-      axisLabel: { color: AX, fontSize: 10 },
-      splitLine: { lineStyle: { color: '#33415555' } },
+      axisLabel: { color: ct.axis, fontSize: 10 },
+      splitLine: { lineStyle: { color: ct.grid } },
     },
     series: [{
       type: 'line', smooth: true, showSymbol: false,
       data: (vix.history || []).map((h: any) => h.ratio),
-      lineStyle: { color: '#38bdf8', width: 2 },
-      areaStyle: { color: 'rgba(56,189,248,0.08)' },
+      lineStyle: { color: ct.isLight ? '#0284c7' : '#38bdf8', width: 2 },
+      areaStyle: { color: ct.isLight ? 'rgba(2,132,199,0.10)' : 'rgba(56,189,248,0.08)' },
       markLine: {
         symbol: 'none', silent: true,
         data: [
-          { yAxis: 1.0, lineStyle: { color: '#ef4444', type: 'dashed' }, label: { formatter: '倒挂 1.0', color: '#ef4444', fontSize: 10 } },
-          { yAxis: 0.95, lineStyle: { color: '#f59e0b', type: 'dashed' }, label: { formatter: '警惕 0.95', color: '#f59e0b', fontSize: 10 } },
+          { yAxis: 1.0, lineStyle: { color: '#dc2626', type: 'dashed' }, label: { formatter: '倒挂 1.0', color: '#dc2626', fontSize: 10 } },
+          { yAxis: 0.95, lineStyle: { color: '#d97706', type: 'dashed' }, label: { formatter: '警惕 0.95', color: '#d97706', fontSize: 10 } },
         ],
       },
     }],
@@ -71,24 +71,25 @@ export default function RiskThermometer() {
   }
   const heatOption = corr.available && {
     backgroundColor: 'transparent',
-    grid: { left: 52, right: 16, top: 16, bottom: 44 },
+    animationDuration: 200,
+    grid: { left: 52, right: 44, top: 12, bottom: 44 },
     tooltip: { formatter: (p: any) => `${syms[p.data[1]]} × ${syms[p.data[0]]}<br/>相关 ${p.data[2]}` },
-    xAxis: { type: 'category', data: syms, axisLabel: { color: AX, fontSize: 10, rotate: 45 }, splitArea: { show: true } },
-    yAxis: { type: 'category', data: syms, axisLabel: { color: AX, fontSize: 10 }, splitArea: { show: true } },
+    xAxis: { type: 'category', data: syms, axisLabel: { color: ct.axis, fontSize: 10, rotate: 45 }, splitArea: { show: true } },
+    yAxis: { type: 'category', data: syms, axisLabel: { color: ct.axis, fontSize: 10 }, splitArea: { show: true } },
     visualMap: {
-      min: 0, max: 1, calculable: true, orient: 'horizontal', left: 'center', bottom: 0,
-      inRange: { color: ['#1e3a5f', '#facc15', '#ef4444'] },
-      textStyle: { color: AX, fontSize: 10 }, itemHeight: 60,
+      min: 0, max: 1, calculable: false, orient: 'vertical', right: 0, top: 'middle',
+      inRange: { color: ct.isLight ? ['#dbeafe', '#fef08a', '#fca5a5'] : ['#1e3a5f', '#a16207', '#b91c1c'] },
+      textStyle: { color: ct.axis, fontSize: 10 }, itemWidth: 10, itemHeight: 110,
     },
     series: [{
       type: 'heatmap', data: heatData,
-      label: { show: true, fontSize: 9, color: '#e2e8f0', formatter: (p: any) => p.data[2].toFixed(2) },
+      label: { show: true, fontSize: 10, fontWeight: 500, color: ct.heatmapLabel, formatter: (p: any) => Number(p.data[2]).toFixed(2) },
     }],
   }
 
   const breadth = t.breadth || {}
   const leadership = t.leadership || {}
-  const pct = (x: number) => `${Math.round(x * 100)}%`
+  const pct = (x: number | null | undefined) => (typeof x === 'number' && Number.isFinite(x) ? `${Math.round(x * 100)}%` : '—')
 
   const bdOption = breadth.available && {
     backgroundColor: 'transparent',
@@ -97,24 +98,24 @@ export default function RiskThermometer() {
     xAxis: {
       type: 'category',
       data: (breadth.history || []).map((h: any) => h.date),
-      axisLabel: { color: AX, fontSize: 10, showMaxLabel: true },
-      axisLine: { lineStyle: { color: '#475569' } },
+      axisLabel: { color: ct.axis, fontSize: 10, showMaxLabel: true },
+      axisLine: { lineStyle: { color: ct.border } },
     },
     yAxis: {
       type: 'value', min: 0, max: 1,
-      axisLabel: { color: AX, fontSize: 10, formatter: (v: number) => pct(v) },
-      splitLine: { lineStyle: { color: '#33415555' } },
+      axisLabel: { color: ct.axis, fontSize: 10, formatter: (v: number) => pct(v) },
+      splitLine: { lineStyle: { color: ct.grid } },
     },
     series: [{
       type: 'line', smooth: true, showSymbol: false,
       data: (breadth.history || []).map((h: any) => h.ma50),
-      lineStyle: { color: '#34d399', width: 2 },
-      areaStyle: { color: 'rgba(52,211,153,0.08)' },
+      lineStyle: { color: ct.isLight ? '#059669' : '#34d399', width: 2 },
+      areaStyle: { color: ct.isLight ? 'rgba(5,150,105,0.10)' : 'rgba(52,211,153,0.08)' },
       markLine: {
         symbol: 'none', silent: true,
         data: [
-          { yAxis: 0.6, lineStyle: { color: '#f59e0b', type: 'dashed' }, label: { formatter: '转弱 60%', color: '#f59e0b', fontSize: 10 } },
-          { yAxis: 0.4, lineStyle: { color: '#ef4444', type: 'dashed' }, label: { formatter: '走弱 40%', color: '#ef4444', fontSize: 10 } },
+          { yAxis: 0.6, lineStyle: { color: '#d97706', type: 'dashed' }, label: { formatter: '转弱 60%', color: '#d97706', fontSize: 10 } },
+          { yAxis: 0.4, lineStyle: { color: '#dc2626', type: 'dashed' }, label: { formatter: '走弱 40%', color: '#dc2626', fontSize: 10 } },
         ],
       },
     }],

@@ -26,7 +26,6 @@ CLI（独立运行，下载 / 更新数据）：
 import logging
 import os
 import time
-import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from pathlib import Path
@@ -41,8 +40,6 @@ from core.market_calendar import (
     get_us_market_status,
     last_closed_us_trading_day,
 )
-
-warnings.filterwarnings('ignore')
 
 _logger = logging.getLogger(__name__)
 # key: str(parquet_path) -> (st_mtime_ns, latest_date)
@@ -482,8 +479,8 @@ class DataStore:
                 for idx, (dl_from, syms) in enumerate(batches, start=1):
                     if cancel_event is not None and cancel_event.is_set():
                         cancelled = True
-                        for _, rest_syms in batches[idx - 1:]:
-                            next_rem.extend((s, dl_from) for s in rest_syms)
+                        for rest_from, rest_syms in batches[idx - 1:]:
+                            next_rem.extend((s, rest_from) for s in rest_syms)
                         break
                     if self._yahoo_tripped:
                         next_rem.extend((s, dl_from) for s in syms)
@@ -508,7 +505,7 @@ class DataStore:
                     source_counts['yahoo'] = source_counts.get('yahoo', 0) + src_written
                 remaining = next_rem
                 if cancelled:
-                    _emit('cancelled', last_done_batch, total_batches, processed_y + (total - len(items) + len(remaining)) if False else processed_y, len(next_rem))
+                    _emit('cancelled', last_done_batch, total_batches, processed_y, len(next_rem))
                     all_no_data = {s for s, _ in remaining if s not in all_got}
                     return written, all_got, all_no_data, True, source_counts
 
@@ -1393,10 +1390,10 @@ def run_cli(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f'  [提示] 补全股票信息跳过：{exc}', flush=True)
 
-        # 清理因子扫描磁盘缓存与旧 unfillable 标记，确保页面立即可见最新行情
+        # 清理因子扫描磁盘缓存与旧 unfillable 标记，确保页面立即可见最新行情（不反向依赖 web 层）
         try:
-            from web.services import factor_svc
-            factor_svc.invalidate_cache()
+            for fp in store.root.glob('.factor_scan_*.json'):
+                fp.unlink(missing_ok=True)
         except Exception:
             pass
         try:

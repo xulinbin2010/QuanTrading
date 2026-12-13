@@ -39,5 +39,10 @@ LOCKF="$(pwd)/data/.scheduler.lock"
 LOCKPIDS=$(lsof -t "$LOCKF" 2>/dev/null)
 if [ -n "$LOCKPIDS" ]; then
     echo "清理仍持有调度锁的残留进程 (PID: $LOCKPIDS)..."
-    kill -9 $LOCKPIDS 2>/dev/null
+    kill $LOCKPIDS 2>/dev/null || true
+    sleep 1
+    REMAINING_LOCK=$(lsof -t "$LOCKF" 2>/dev/null)
+    if [ -n "$REMAINING_LOCK" ]; then
+        kill -9 $REMAINING_LOCK 2>/dev/null || true
+    fi
 fi

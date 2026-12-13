@@ -8,6 +8,8 @@ import {
 } from '../api/client'
 import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import SymbolLink from '../components/SymbolLink'
+import { BoolIcon } from '../components/DataCells'
+import { queryKeys } from '../api/queryKeys'
 
 type ViewMode = 'rs' | 'rotation'
 type QuickFilter = 'all' | 'buy' | 'uptrend'
@@ -69,10 +71,6 @@ const CN_SCAN_TIPS = {
   },
 } as const
 
-function BoolIcon({ v }: { v: boolean }) {
-  return v ? <span className="text-green-400">✓</span> : <span className="text-slate-500">✗</span>
-}
-
 export default function CNScanner() {
   const qc = useQueryClient()
   const [board, setBoard] = useState<CNBoardKey>('main')
@@ -81,14 +79,14 @@ export default function CNScanner() {
   const [search, setSearch] = useState('')
   const [refreshing, setRefreshing] = useState(false)
 
-  const { data: boards = [] } = useQuery({ queryKey: ['cn-boards'], queryFn: getCnBoards })
+  const { data: boards = [] } = useQuery({ queryKey: queryKeys.cn.boards, queryFn: getCnBoards })
   const { data: freshness, refetch: refetchFreshness } = useQuery({
-    queryKey: ['cn-freshness', board],
+    queryKey: queryKeys.cn.freshness(board),
     queryFn: () => getCnFreshness(board),
   })
 
   const { data: scanData, isFetching, error: scanErr } = useQuery({
-    queryKey: ['cn-scan', board],
+    queryKey: queryKeys.cn.scan(board),
     queryFn: () => scanCnBoard(board, 0, false),
   })
 
@@ -96,7 +94,7 @@ export default function CNScanner() {
     setRefreshing(true)
     try {
       const d = await scanCnBoard(board, 0, true)
-      qc.setQueryData(['cn-scan', board], d)
+      qc.setQueryData(queryKeys.cn.scan(board), d)
       refetchFreshness()
     } finally {
       setRefreshing(false)

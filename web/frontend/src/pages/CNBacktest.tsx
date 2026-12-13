@@ -8,10 +8,13 @@ import {
   getCnBacktestStatus,
   getCnFreshness,
   runCnBacktest,
+  type CNBearMode,
   type CNBoardInfo,
   type CNBoardKey,
   type CNStrategyKey,
 } from '../api/client'
+import { queryKeys } from '../api/queryKeys'
+import { useChartTheme } from '../hooks/useChartTheme'
 import DatePicker, { dateToStr } from '../components/DatePicker'
 import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import SymbolLink from '../components/SymbolLink'
@@ -102,21 +105,15 @@ function CNEquityChart({
   data: { date: string; equity: number; bench_equity: number }[]
   benchmarkName: string
 }) {
-  const [theme, setTheme] = useState(() => document.documentElement.className)
-  useEffect(() => {
-    const root = document.documentElement
-    const obs = new MutationObserver(() => setTheme(root.className))
-    obs.observe(root, { attributes: true, attributeFilter: ['class'] })
-    return () => obs.disconnect()
-  }, [])
+  const ct = useChartTheme()
   const chartColors = useMemo(() => {
     const cs = getComputedStyle(document.documentElement)
     return {
-      axis: cs.getPropertyValue('--color-slate-400').trim() || '#94a3b8',
-      grid: cs.getPropertyValue('--color-slate-700').trim() || '#1e293b',
-      border: cs.getPropertyValue('--color-slate-600').trim() || '#334155',
+      axis: ct.axis,
+      grid: cs.getPropertyValue('--color-slate-700').trim() || ct.grid,
+      border: ct.border,
     }
-  }, [theme])
+  }, [ct])
 
   if (!data.length) return null
   const option = {
@@ -158,17 +155,24 @@ function CNEquityChart({
       },
     ],
   }
-  return <ReactECharts option={option} style={{ height: 290 }} />
+  return <ReactECharts option={option} notMerge style={{ height: 290 }} />
 }
 
 function formatRegimeTag(p: {
   regime_enabled?: boolean
+  bear_mode?: CNBearMode
   force_flat_in_bear?: boolean
   breadth_override_pct?: number | null
 }) {
-  if (p.regime_enabled === false) return '关闭风控'
+  if (p.bear_mode === 'off' || p.regime_enabled === false) return '关闭风控'
   const parts: string[] = []
-  parts.push(p.force_flat_in_bear ? '弱市清仓' : '标准风控')
+  if (p.bear_mode === 'light_bear') {
+    parts.push('弱市轻仓(1槽)')
+  } else if (p.bear_mode === 'strict_zero' || p.force_flat_in_bear) {
+    parts.push('严格0仓')
+  } else {
+    parts.push('标准风控')
+  }
   if (p.breadth_override_pct != null) {
     parts.push(`宽度≥${Math.round(p.breadth_override_pct * 100)}%`)
   }
@@ -176,16 +180,23 @@ function formatRegimeTag(p: {
 }
 
 function CNBacktestResult({ taskId }: { taskId: string }) {
+  const qc = useQueryClient()
   const { data: status } = useQuery({
-    queryKey: ['cn-bt-status', taskId],
+    queryKey: queryKeys.cn.btStatus(taskId),
     queryFn: () => getCnBacktestStatus(taskId),
     refetchInterval: q => (q.state.data?.status === 'running' || q.state.data?.status === 'pending' ? 1500 : false),
   })
   const { data: result } = useQuery({
-    queryKey: ['cn-bt-result', taskId],
+    queryKey: queryKeys.cn.btResult(taskId),
     queryFn: () => getCnBacktestResult(taskId),
     enabled: status?.status === 'completed',
   })
+
+  useEffect(() => {
+    if (status?.status === 'completed' || status?.status === 'failed') {
+      qc.invalidateQueries({ queryKey: queryKeys.cn.btHistory })
+    }
+  }, [status?.status, taskId, qc])
 
   if (status?.status === 'failed') {
     return (
@@ -294,7 +305,6 @@ function CNBacktestResult({ taskId }: { taskId: string }) {
 }
 
 export default function CNBacktest() {
-  const qc = useQueryClient()
   const { data: boards = [] } = useQuery({ queryKey: ['cn-boards'], queryFn: getCnBoards })
   const [board, setBoard] = useState<CNBoardKey>('main')
   const [strategy, setStrategy] = useState<CNStrategyKey>('cn_rs_momentum')
@@ -315,10 +325,9 @@ export default function CNBacktest() {
   const [trailStopPct, setTrailStopPct] = useState(-6)
   const [rebalanceDays, setRebalanceDays] = useState(10)
   const [rotationTopN, setRotationTopN] = useState(5)
-  const [regimeEnabled, setRegimeEnabled] = useState(true)
+  const [bearMode, setBearMode] = useState<CNBearMode>('strict_zero')
   const [enableBreadthOverride, setEnableBreadthOverride] = useState(false)
   const [breadthOverridePct, setBreadthOverridePct] = useState(55)
-  const [forceFlatBear, setForceFlatBear] = useState(false)
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null)
 
   const currentBoard: CNBoardInfo | undefined = boards.find(b => b.key === board)
@@ -350,7 +359,6 @@ export default function CNBacktest() {
     mutationFn: runCnBacktest,
     onSuccess: d => {
       setActiveTaskId(d.task_id)
-      setTimeout(() => qc.invalidateQueries({ queryKey: ['cn-bt-history'] }), 1200)
     },
   })
 
@@ -370,9 +378,10 @@ export default function CNBacktest() {
       rs_period: rsPeriod,
       rebalance_days: rebalanceDays,
       rotation_top_n: rotationTopN,
-      regime_enabled: regimeEnabled,
-      breadth_override_pct: regimeEnabled && enableBreadthOverride ? breadthOverridePct / 100 : null,
-      force_flat_in_bear: regimeEnabled ? forceFlatBear : false,
+      regime_enabled: bearMode !== 'off',
+      bear_mode: bearMode,
+      breadth_override_pct: bearMode !== 'off' && enableBreadthOverride ? breadthOverridePct / 100 : null,
+      force_flat_in_bear: bearMode === 'strict_zero',
     })
   }
 
@@ -616,81 +625,74 @@ export default function CNBacktest() {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-700/70">
-          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-300">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-300">
             <HoverTip
               title={CN_TOOLTIPS.regime_enabled.title}
-              body={CN_TOOLTIPS.regime_enabled.body}
+              body="严格避险(0仓)：BEAR 期禁开新仓并清仓；弱市轻仓(1槽 Top 5%)：BEAR 期允许保留 1 个高确定性龙头槽位；关闭：裸策略对照。"
               placement="top"
               align="left"
             >
-              <label className="flex items-center gap-2 cursor-pointer font-medium text-slate-200">
-                <input
-                  type="checkbox"
-                  checked={regimeEnabled}
-                  onChange={e => setRegimeEnabled(e.target.checked)}
-                  className="rounded border-slate-600"
-                />
-                <span className="inline-flex items-center">
-                  启用大盘温度风控
-                  <TipHintIcon />
-                </span>
-              </label>
+              <span className="inline-flex items-center font-medium text-slate-200">
+                大盘熊市风控模式
+                <TipHintIcon />
+              </span>
             </HoverTip>
 
-            {regimeEnabled ? (
-              <>
-                <HoverTip
-                  title={CN_TOOLTIPS.force_flat_in_bear.title}
-                  body={CN_TOOLTIPS.force_flat_in_bear.body}
-                  placement="top"
-                  align="left"
+            <div className="flex items-center gap-1.5">
+              {(
+                [
+                  { v: 'strict_zero', label: '严格避险(0仓)' },
+                  { v: 'light_bear', label: '弱市轻仓(1槽 Top5%)' },
+                  { v: 'off', label: '关闭' },
+                ] as const
+              ).map(opt => (
+                <button
+                  key={opt.v}
+                  type="button"
+                  onClick={() => setBearMode(opt.v)}
+                  className={`px-2.5 py-1 rounded text-xs font-medium border transition-colors ${
+                    bearMode === opt.v
+                      ? 'bg-blue-600 text-white border-blue-500'
+                      : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
+                  }`}
                 >
-                  <label className="flex items-center gap-2 cursor-pointer">
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {bearMode !== 'off' ? (
+              <HoverTip
+                title={CN_TOOLTIPS.breadth_override.title}
+                body={CN_TOOLTIPS.breadth_override.body}
+                placement="top"
+                align="left"
+              >
+                <div className="flex items-center gap-1.5">
+                  <label className="flex items-center gap-1.5 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={forceFlatBear}
-                      onChange={e => setForceFlatBear(e.target.checked)}
+                      checked={enableBreadthOverride}
+                      onChange={e => setEnableBreadthOverride(e.target.checked)}
                       className="rounded border-slate-600"
                     />
-                    <span className="inline-flex items-center">
-                      弱市/熔断强制清仓
-                      <TipHintIcon />
-                    </span>
+                    <span>放宽结构性行情（MA60宽度 ≥</span>
                   </label>
-                </HoverTip>
-
-                <HoverTip
-                  title={CN_TOOLTIPS.breadth_override.title}
-                  body={CN_TOOLTIPS.breadth_override.body}
-                  placement="top"
-                  align="left"
-                >
-                  <div className="flex items-center gap-1.5">
-                    <label className="flex items-center gap-1.5 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={enableBreadthOverride}
-                        onChange={e => setEnableBreadthOverride(e.target.checked)}
-                        className="rounded border-slate-600"
-                      />
-                      <span>放宽结构性行情（MA60宽度 ≥</span>
-                    </label>
-                    <input
-                      type="number"
-                      min={30}
-                      max={85}
-                      disabled={!enableBreadthOverride}
-                      value={breadthOverridePct}
-                      onChange={e => setBreadthOverridePct(Math.max(30, Math.min(85, Number(e.target.value) || 55)))}
-                      className="w-14 px-1.5 py-0.5 text-xs bg-slate-900 border border-slate-600 rounded text-slate-100 disabled:opacity-50"
-                    />
-                    <span className="inline-flex items-center">
-                      % 转震荡轻仓）
-                      <TipHintIcon />
-                    </span>
-                  </div>
-                </HoverTip>
-              </>
+                  <input
+                    type="number"
+                    min={30}
+                    max={85}
+                    disabled={!enableBreadthOverride}
+                    value={breadthOverridePct}
+                    onChange={e => setBreadthOverridePct(Math.max(30, Math.min(85, Number(e.target.value) || 55)))}
+                    className="w-14 px-1.5 py-0.5 text-xs bg-slate-900 border border-slate-600 rounded text-slate-100 disabled:opacity-50"
+                  />
+                  <span className="inline-flex items-center">
+                    % 转震荡轻仓）
+                    <TipHintIcon />
+                  </span>
+                </div>
+              </HoverTip>
             ) : (
               <span className="text-amber-400">
                 裸策略对照模式：不限制弱市开仓，仅保留个股止损与 T+1/涨跌停规则

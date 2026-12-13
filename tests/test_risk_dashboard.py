@@ -47,7 +47,7 @@ def _dashboard(thermometer: dict, leverage: dict) -> dict:
 
 class RiskDashboardTest(unittest.TestCase):
     def test_empty_holdings_returns_none_and_unavailable_correlation(self):
-        with patch('web.services.paper_portfolio_svc.get_paper_holdings_for_risk', return_value=([], {})):
+        with patch('web.services.lab_svc.get_primary_holdings_for_risk', return_value=([], {})):
             syms, weights, source = risk_svc._get_holdings()
             corr = risk_svc._portfolio_correlation()
         self.assertEqual((syms, weights, source), ([], {}, 'none'))
@@ -98,7 +98,7 @@ class RiskDashboardTest(unittest.TestCase):
 
     def test_get_holdings_reads_paper_portfolio_without_ib(self):
         with patch(
-            'web.services.paper_portfolio_svc.get_paper_holdings_for_risk',
+            'web.services.lab_svc.get_primary_holdings_for_risk',
             return_value=(['NVDA', 'AVGO'], {'NVDA': 0.6, 'AVGO': 0.4}),
         ):
             syms, weights, source = risk_svc._get_holdings()

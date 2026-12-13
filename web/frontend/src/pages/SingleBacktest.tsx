@@ -3,6 +3,7 @@ import ReactECharts from 'echarts-for-react'
 import DatePicker from '../components/DatePicker'
 import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import SymbolLink from '../components/SymbolLink'
+import { useChartTheme as useSharedChartTheme } from '../hooks/useChartTheme'
 
 const SINGLE_BT_RULES = [
   '纯现金 1x 单股波段回测（无融资杠杆）：首次入场建立底仓，趋势多头回踩 EMA21 附近分批补仓，短线偏离 EMA21 超过 ATR 倍数时卖出加仓批次锁定波段利润，收盘跌破止损 EMA 全部清仓。',
@@ -30,15 +31,10 @@ const SINGLE_TIPS = {
 
 // ── 主题感知配色（dark / day / night）─────────────────────────
 function useChartTheme() {
-  const get = () => document.documentElement.classList.contains('dark')
-  const [isDark, setIsDark] = useState<boolean>(get)
-  useEffect(() => {
-    const obs = new MutationObserver(() => setIsDark(get()))
-    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
-    return () => obs.disconnect()
-  }, [])
-  if (isDark) return {
+  const ct = useSharedChartTheme()
+  if (ct.isDark) return {
     text: '#cbd5e1', axis: '#94a3b8', grid: '#1e293b',
+    tooltipBg: '#1e293b', tooltipBorder: '#334155', tooltipText: '#e2e8f0',
     close: '#e2e8f0', emaFast: '#f97316', emaSlow: '#8b5cf6',
     bh: '#22c55e', bhBase: '#84cc16', rs: '#3b82f6', spy: '#94a3b8',
     buy: '#22c55e', sell: '#ef4444',
@@ -46,6 +42,7 @@ function useChartTheme() {
   // light（day / night 通用）
   return {
     text: '#1f2937', axis: '#475569', grid: '#cbd5e1',
+    tooltipBg: '#ffffff', tooltipBorder: '#cbd5e1', tooltipText: '#1a2636',
     close: '#0f172a', emaFast: '#c2410c', emaSlow: '#6d28d9',
     bh: '#15803d', bhBase: '#4d7c0f', rs: '#1d4ed8', spy: '#475569',
     buy: '#15803d', sell: '#b91c1c',
@@ -107,22 +104,40 @@ export default function SingleBacktest() {
   // 轮询任务状态
   useEffect(() => {
     if (!taskId || status === 'completed' || status === 'failed') return
+    let cancelled = false
+    let inFlight = false
     const id = setInterval(async () => {
+      if (inFlight || cancelled) return
+      inFlight = true
       try {
         const s = await getSingleBtStatus(taskId)
+        if (cancelled) return
         setStatus(s.status)
         if (s.status === 'completed') {
+          clearInterval(id)
           const r = await getSingleBtResult(taskId)
-          setResult(r)
-          loadHistory()
+          if (!cancelled) {
+            setResult(r)
+            loadHistory()
+          }
         } else if (s.status === 'failed') {
+          clearInterval(id)
           setError(s.error || '任务失败')
         }
       } catch (e: any) {
-        setError(e?.message || '查询失败')
+        if (!cancelled) {
+          clearInterval(id)
+          setStatus('failed')
+          setError(e?.response?.data?.detail || e?.message || '查询失败')
+        }
+      } finally {
+        inFlight = false
       }
     }, 800)
-    return () => clearInterval(id)
+    return () => {
+      cancelled = true
+      clearInterval(id)
+    }
   }, [taskId, status])
 
   const handleRun = async () => {
@@ -151,13 +166,15 @@ export default function SingleBacktest() {
   }
 
   const loadHistoryItem = async (item: any) => {
-    setError(null); setResult(null); setStatus('pending')
-    setTaskId(item.task_id)
+    setError(null); setResult(null); setTaskId(null); setStatus('completed')
     try {
       const r = await getSingleBtResult(item.task_id)
-      setResult(r); setStatus('completed')
+      setTaskId(item.task_id)
+      setResult(r)
+      setStatus('completed')
     } catch (e: any) {
-      setError(e?.message || '加载失败'); setStatus('failed')
+      setError(e?.response?.data?.detail || e?.message || '加载失败')
+      setStatus('failed')
     }
   }
 
@@ -167,26 +184,30 @@ export default function SingleBacktest() {
     <div className="space-y-4">
       {/* 标题 */}
       <div className="flex items-center gap-2">
-        <h1 className="text-lg font-semibold text-slate-200">单股回测 — EMA21 补仓策略</h1>
+        <h1 className="text-lg font-semibold text-slate-100">单股回测 — EMA21 补仓策略</h1>
         <PageRuleTip title="单股回测策略与对比口径" items={SINGLE_BT_RULES} />
       </div>
 
       {/* 参数面板 */}
-      <div className="bg-slate-800 rounded-lg border border-slate-700 p-4 space-y-3">
+      <div className="bg-slate-800 rounded-xl border border-slate-700 p-4 space-y-3">
         {/* 入场模式开关（显著） */}
-        <div className="flex items-center gap-3 pb-2 border-b border-slate-700">
+        <div className="flex flex-wrap items-center gap-2 pb-2.5 border-b border-slate-700">
           <span className="text-xs text-slate-400">入场模式：</span>
           <HoverTip title={SINGLE_TIPS.rsEntry.title} body={SINGLE_TIPS.rsEntry.body}>
             <button onClick={() => setEntryMode('rs_momentum')}
-              className={`px-3 py-1 text-xs rounded transition-colors ${
-                entryMode === 'rs_momentum' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-400 hover:text-slate-200'}`}>
+              className={`px-3 py-1 text-xs rounded-md border transition-colors ${
+                entryMode === 'rs_momentum'
+                  ? 'bg-blue-600 border-blue-500 text-white font-medium'
+                  : 'bg-slate-900/60 border-slate-700 text-slate-300 hover:border-slate-500'}`}>
               RSMomentum 严苛
             </button>
           </HoverTip>
           <HoverTip title={SINGLE_TIPS.emaEntry.title} body={SINGLE_TIPS.emaEntry.body}>
             <button onClick={() => setEntryMode('ema_relaxed')}
-              className={`px-3 py-1 text-xs rounded transition-colors ${
-                entryMode === 'ema_relaxed' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-400 hover:text-slate-200'}`}>
+              className={`px-3 py-1 text-xs rounded-md border transition-colors ${
+                entryMode === 'ema_relaxed'
+                  ? 'bg-blue-600 border-blue-500 text-white font-medium'
+                  : 'bg-slate-900/60 border-slate-700 text-slate-300 hover:border-slate-500'}`}>
               EMA 宽松 (close&gt;EMA21 且 EMA21&gt;EMA50)
             </button>
           </HoverTip>
@@ -203,7 +224,7 @@ export default function SingleBacktest() {
             <label className="text-xs text-slate-400 block mb-1">股票代码</label>
             <input value={symbol} onChange={e => setSymbol(e.target.value.toUpperCase())}
               onKeyDown={e => { if (e.key === 'Enter' && !running) handleRun() }}
-              className="w-full bg-slate-700 border border-slate-600 rounded px-3 py-1.5 text-sm text-white font-mono focus:outline-none focus:border-blue-500" />
+              className="w-full bg-slate-900 border border-slate-600 rounded-md px-3 py-1.5 text-sm text-slate-100 font-mono focus:outline-none focus:border-blue-500" />
           </div>
           <DatePicker value={start} onChange={setStart} label="开始日期" />
           <DatePicker value={end}   onChange={setEnd}   label="结束日期" />
@@ -218,7 +239,7 @@ export default function SingleBacktest() {
         </div>
         <div className="flex items-center gap-3">
           <button onClick={handleRun} disabled={running || !symbol.trim()}
-            className="px-4 py-2 text-sm bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded text-white transition-colors">
+            className="px-4 py-2 text-sm bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg text-white font-medium transition-colors">
             {running ? '回测中…' : '开始回测'}
           </button>
           {status !== 'idle' && (
@@ -241,7 +262,7 @@ export default function SingleBacktest() {
 
       {/* 历史 */}
       {history.length > 0 && (
-        <div className="bg-slate-800 rounded-lg border border-slate-700 p-4">
+        <div className="bg-slate-800 rounded-xl border border-slate-700 p-4">
           <div className="text-sm font-medium text-slate-200 mb-2">最近回测</div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
@@ -305,7 +326,7 @@ function NumInput({ label, value, onChange, step = 1, digits = 0, tip }: {
           const v = Number(e.target.value)
           if (!Number.isNaN(v)) onChange(v)
         }}
-        className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm text-white font-mono focus:outline-none focus:border-blue-500" />
+        className="w-full bg-slate-900 border border-slate-600 rounded-md px-2.5 py-1.5 text-sm text-slate-100 font-mono focus:outline-none focus:border-blue-500" />
     </div>
   )
 }
@@ -345,8 +366,10 @@ function PositionPresetsRow({ basePct, addSizeMult, maxAdds, onApply }: {
           body={`底仓 ${(p.base * 100).toFixed(0)}% · 补仓倍数 ${p.mult.toFixed(1)}× · 最多补仓 ${p.adds} 次（${p.hint}）`}
         >
           <button onClick={() => onApply(p)}
-            className={`px-2.5 py-1 text-xs rounded transition-colors ${
-              matched === p.key ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'}`}>
+            className={`px-2.5 py-1 text-xs rounded-md border transition-colors ${
+              matched === p.key
+                ? 'bg-blue-600 border-blue-500 text-white font-medium'
+                : 'bg-slate-900/60 border-slate-700 text-slate-300 hover:border-slate-500'}`}>
             {p.label}
           </button>
         </HoverTip>
@@ -441,7 +464,12 @@ function ResultPanel({ data }: { data: any }) {
       <EquityChart equity={equity} />
 
       {/* 价格 + EMA + 买卖点 */}
-      <PriceChart equity={equity} emaTrades={emaTrades} />
+      <PriceChart
+        equity={equity}
+        emaTrades={emaTrades}
+        emaFast={data?.params?.ema_fast ?? 21}
+        stopEma={data?.params?.stop_ema_period ?? 50}
+      />
 
       {/* 交易明细 */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -458,8 +486,14 @@ function EquityChart({ equity }: { equity: any[] }) {
     backgroundColor: 'transparent',
     grid: { left: 60, right: 30, top: 30, bottom: 30 },
     legend: { textStyle: { color: c.text, fontSize: 11 }, top: 4 },
-    tooltip: { trigger: 'axis', valueFormatter: (v: number) =>
-      v?.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }) },
+    tooltip: {
+      trigger: 'axis',
+      backgroundColor: c.tooltipBg,
+      borderColor: c.tooltipBorder,
+      textStyle: { color: c.tooltipText, fontSize: 12 },
+      valueFormatter: (v: number) =>
+        v?.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }),
+    },
     xAxis: { type: 'category', data: equity.map(p => p.date), axisLabel: { color: c.axis, fontSize: 10 } },
     yAxis: { type: 'value', scale: true, axisLabel: { color: c.axis, fontSize: 10 }, splitLine: { lineStyle: { color: c.grid } } },
     series: [
@@ -476,15 +510,27 @@ function EquityChart({ equity }: { equity: any[] }) {
     ],
   }), [equity, c])
   return (
-    <div className="bg-slate-800 rounded-lg border border-slate-700 p-3">
+    <div className="bg-slate-800 rounded-xl border border-slate-700 p-4">
       <div className="text-sm text-slate-300 mb-1">权益曲线</div>
       <ReactECharts option={option} style={{ height: 320 }} notMerge />
     </div>
   )
 }
 
-function PriceChart({ equity, emaTrades }: { equity: any[]; emaTrades: any[] }) {
+function PriceChart({
+  equity,
+  emaTrades,
+  emaFast = 21,
+  stopEma = 50,
+}: {
+  equity: any[]
+  emaTrades: any[]
+  emaFast?: number
+  stopEma?: number
+}) {
   const c = useChartTheme()
+  const fastName = `EMA${emaFast}`
+  const slowName = `EMA${stopEma}`
   const dateIdx: Record<string, number> = {}
   equity.forEach((p, i) => { dateIdx[p.date] = i })
   const buyPts: any[] = []
@@ -501,15 +547,20 @@ function PriceChart({ equity, emaTrades }: { equity: any[]; emaTrades: any[] }) 
     backgroundColor: 'transparent',
     grid: { left: 60, right: 30, top: 30, bottom: 30 },
     legend: { textStyle: { color: c.text, fontSize: 11 }, top: 4 },
-    tooltip: { trigger: 'axis' },
+    tooltip: {
+      trigger: 'axis',
+      backgroundColor: c.tooltipBg,
+      borderColor: c.tooltipBorder,
+      textStyle: { color: c.tooltipText, fontSize: 12 },
+    },
     xAxis: { type: 'category', data: equity.map(p => p.date), axisLabel: { color: c.axis, fontSize: 10 } },
     yAxis: { type: 'value', scale: true, axisLabel: { color: c.axis, fontSize: 10 }, splitLine: { lineStyle: { color: c.grid } } },
     series: [
       { name: '收盘', type: 'line', symbol: 'none', smooth: false,
         data: equity.map(p => p.close), lineStyle: { color: c.close, width: 1.5 } },
-      { name: 'EMA21', type: 'line', symbol: 'none', smooth: true,
+      { name: fastName, type: 'line', symbol: 'none', smooth: true,
         data: equity.map(p => p.ema_fast), lineStyle: { color: c.emaFast, width: 1.5 } },
-      { name: 'EMA50', type: 'line', symbol: 'none', smooth: true,
+      { name: slowName, type: 'line', symbol: 'none', smooth: true,
         data: equity.map(p => p.ema_slow), lineStyle: { color: c.emaSlow, width: 1.5, type: 'dashed' } },
       { name: '买入', type: 'scatter', symbolSize: 10, itemStyle: { color: c.buy },
         data: buyPts.map(([d, px, kind, sh]) => ({
@@ -524,10 +575,10 @@ function PriceChart({ equity, emaTrades }: { equity: any[]; emaTrades: any[] }) 
           tooltip: { formatter: () => `${d}<br/>${kind} ${sh} 股 @ ${px}<br/>盈亏 ${pnl?.toFixed(0) ?? '-'}` },
         })) },
     ],
-  }), [equity, emaTrades, c])
+  }), [equity, emaTrades, c, fastName, slowName])
   return (
-    <div className="bg-slate-800 rounded-lg border border-slate-700 p-3">
-      <div className="text-sm text-slate-300 mb-1">价格 + EMA + 买卖点（EMA21 策略）</div>
+    <div className="bg-slate-800 rounded-xl border border-slate-700 p-4">
+      <div className="text-sm text-slate-300 mb-1">价格 + {fastName}/{slowName} + 买卖点</div>
       <ReactECharts option={option} style={{ height: 320 }} notMerge />
     </div>
   )
@@ -535,7 +586,7 @@ function PriceChart({ equity, emaTrades }: { equity: any[]; emaTrades: any[] }) 
 
 function TradeTable({ title, trades }: { title: string; trades: any[] }) {
   return (
-    <div className="bg-slate-800 rounded-lg border border-slate-700 p-3">
+    <div className="bg-slate-800 rounded-xl border border-slate-700 p-4">
       <div className="text-sm text-slate-300 mb-2">{title}（{trades.length}）</div>
       <div className="max-h-[300px] overflow-y-auto">
         <table className="w-full text-xs">

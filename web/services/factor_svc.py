@@ -42,17 +42,29 @@ _scan_cache: dict = {}         # key: universe, value: {ts, data}
 _scan_running: dict[str, bool] = {}   # 正在后台扫描的 universe
 _scan_errors: dict[str, str] = {}
 _scan_lock = threading.Lock()
+from tempfile import NamedTemporaryFile
+import re
+
 CACHE_TTL = 3600               # 秒
 _CACHE_DIR = Path(__file__).resolve().parents[2] / 'data'
+_SAFE_UNIVERSE_RE = re.compile(r'^[A-Za-z0-9_+.-]{1,64}$')
 
 
 def _cache_file(universe: str) -> Path:
-    return _CACHE_DIR / f'.factor_scan_{universe}.json'
+    if not universe or not _SAFE_UNIVERSE_RE.match(universe) or '..' in universe:
+        raise ValueError(f'非法股票池标识: {universe}')
+    target = (_CACHE_DIR / f'.factor_scan_{universe}.json').resolve()
+    if not target.is_relative_to(_CACHE_DIR.resolve()):
+        raise ValueError(f'非法股票池路径: {universe}')
+    return target
 
 
 def _read_file_cache(universe: str) -> dict | None:
     """读取最近成功结果（含过期结果），刷新失败时仍可展示。"""
-    fp = _cache_file(universe)
+    try:
+        fp = _cache_file(universe)
+    except ValueError:
+        return None
     if not fp.exists():
         return None
     try:
@@ -62,15 +74,15 @@ def _read_file_cache(universe: str) -> dict | None:
         return None
     if not isinstance(entry, dict) or not isinstance(entry.get('data'), dict):
         return None
-    _scan_cache[universe] = entry   # 回灌内存，下次走快速路径
+    with _scan_lock:
+        _scan_cache[universe] = entry   # 回灌内存，下次走快速路径
     return entry
 
 
 def _write_file_cache(universe: str, entry: dict) -> None:
     try:
-        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        with open(_cache_file(universe), 'w', encoding='utf-8') as f:
-            json.dump(entry, f, ensure_ascii=False)
+        from core.io_utils import atomic_write_json
+        atomic_write_json(_cache_file(universe), entry)
     except Exception:
         pass
 
@@ -89,7 +101,8 @@ def _current_spy_sig() -> tuple[str | None, int | None]:
 
 
 def _cache_valid(universe: str) -> bool:
-    entry = _scan_cache.get(universe)
+    with _scan_lock:
+        entry = _scan_cache.get(universe)
     if entry is None:
         entry = _read_file_cache(universe)
     elif 'spy_sig' not in entry and time.time() - entry.get('ts', 0) >= CACHE_TTL:
@@ -106,10 +119,13 @@ def _cache_valid(universe: str) -> bool:
 
 def invalidate_cache(universe: str = None):
     if universe:
-        _scan_cache.pop(universe, None)
-        _cache_file(universe).unlink(missing_ok=True)
+        target = _cache_file(universe)
+        with _scan_lock:
+            _scan_cache.pop(universe, None)
+        target.unlink(missing_ok=True)
     else:
-        _scan_cache.clear()
+        with _scan_lock:
+            _scan_cache.clear()
         for fp in _CACHE_DIR.glob('.factor_scan_*.json'):
             fp.unlink(missing_ok=True)
 
@@ -165,32 +181,9 @@ def _parse_bool(val, default=False) -> bool:
 
 
 def get_factor_params_from_db(key: str) -> dict:
-    """从 DB 读取某因子的参数覆盖值"""
-    import config
-    from strategies.factors.registry import get_registry
-    registry = get_registry()
-    meta = registry.get(key)
-    if not meta:
-        return {}
-    params = {pname: pdefault for pname, (pdefault, _, _) in meta.params.items()}
-    try:
-        import sqlite3
-        conn = sqlite3.connect(config.DB_PATH, timeout=2)
-        cur = conn.cursor()
-        prefix = f'FACTOR_{key}_PARAM_'
-        cur.execute("SELECT key, value FROM config_store WHERE key LIKE ?", (prefix + '%',))
-        for row_key, row_val in cur.fetchall():
-            pname = row_key[len(prefix):]
-            if pname in meta.params:
-                _, ptype, _ = meta.params[pname]
-                try:
-                    params[pname] = ptype(row_val)
-                except Exception:
-                    pass
-        conn.close()
-    except Exception:
-        pass
-    return params
+    """从 DB 读取某因子的参数覆盖值（委托至 strategies.factors.registry 单一实现）。"""
+    from strategies.factors.registry import get_factor_params_from_db as _get_params
+    return _get_params(key)
 
 
 # ── 公共数据加载 ───────────────────────────────────────────
@@ -261,10 +254,12 @@ def _run_scan(universe: str, top: int) -> None:
     try:
         result = _do_scan(universe, top)
         entry = {'ts': time.time(), 'spy_sig': list(_current_spy_sig()), 'data': result}
-        _scan_cache[universe] = entry
+        with _scan_lock:
+            _scan_cache[universe] = entry
         _write_file_cache(universe, entry)
     except Exception as exc:
-        _scan_errors[universe] = str(exc) or type(exc).__name__
+        with _scan_lock:
+            _scan_errors[universe] = str(exc) or type(exc).__name__
     finally:
         with _scan_lock:
             _scan_running.pop(universe, None)
@@ -469,7 +464,7 @@ def get_stock_factors(symbol: str, days: int = 120, *, years: int | None = None)
 
     store = DataStore()
     price_map = store.get([symbol, 'SPY'], start=start_date, end=end_date,
-                          min_rows=60, auto_update=True)
+                          min_rows=60, auto_update=False)
 
     df = price_map.get(symbol)
     spy_df = price_map.get('SPY')

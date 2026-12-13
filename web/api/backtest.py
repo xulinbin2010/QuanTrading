@@ -1,6 +1,6 @@
 """策略回测 API 路由"""
-from fastapi import APIRouter, HTTPException, Query
-from web.models import BacktestRequest, WalkForwardRequest, FactorComboSaveRequest
+from fastapi import APIRouter, HTTPException
+from web.models import BacktestRequest, FactorComboSaveRequest
 from web.services import backtest_svc
 
 router = APIRouter(prefix='/api/backtest', tags=['backtest'])
@@ -12,6 +12,9 @@ def run(req: BacktestRequest):
     params = {
         'period':          req.period,
         'top':             req.top_n,
+        'initial_cash':    req.initial_cash,
+        'position_pct':    req.position_pct,
+        'exit_mode':       req.exit_mode,
         'start':           req.start,
         'end':             req.end,
         'universe':        req.universe,
@@ -23,9 +26,8 @@ def run(req: BacktestRequest):
         'factor_params':   req.factor_params,
         'pool_mode':       req.pool_mode,
         'strategy':        req.strategy,
-        'hard_stop':       req.hard_stop,
-        'pos_pct':         req.pos_pct,
-        'ema_stop':        req.ema_stop,
+        'strategy_id':     req.strategy_id or req.strategy,
+        'plugins':         req.plugins,
         # 止损参数覆盖（None 表示使用 config 值）
         'stop_loss_pct':              req.stop_loss_pct,
         'atr_stop_multiplier':        req.atr_stop_multiplier,
@@ -72,19 +74,18 @@ def history():
     return backtest_svc.get_history()
 
 
-@router.post('/walk-forward')
-def walk_forward(req: WalkForwardRequest):
-    """提交 Walk-Forward 验证任务，立即返回 task_id，后台异步执行"""
-    params = {
-        'train_months': req.train_months,
-        'test_months':  req.test_months,
-        'total_start':  req.total_start,
-        'total_end':    req.total_end,
-        'universe':     req.universe,
-        'top':          req.top_n,
-    }
-    task_id = backtest_svc.submit_walk_forward(params)
-    return {'task_id': task_id}
+@router.delete('/history/{task_id}')
+def delete_history_item(task_id: str):
+    ok = backtest_svc.delete_history_item(task_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail='历史记录不存在或任务正在运行中')
+    return {'status': 'deleted', 'task_id': task_id}
+
+
+@router.delete('/history')
+def clear_history():
+    deleted = backtest_svc.clear_history()
+    return {'status': 'cleared', 'deleted': deleted}
 
 
 @router.get('/combos')

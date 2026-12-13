@@ -576,21 +576,21 @@ def _fetch_us_margin(force: bool = False) -> dict[str, Any]:
 
 
 def _load_personal_snapshot() -> dict[str, Any]:
-    """读取本地模拟盘当前持仓，生成不依赖券商的组合杠杆与暴露指标。"""
+    """读取策略实验室美股主组合当前持仓，生成不依赖券商的组合杠杆与暴露指标。"""
     try:
-        from web.services import paper_portfolio_svc
+        from web.services import lab_svc
 
-        summary = paper_portfolio_svc.get_summary(include_preview=False) or {}
+        summary = lab_svc.get_primary_summary_for_leverage('us') or {}
     except Exception as exc:
-        return {"available": False, "error": f"读取模拟盘失败：{exc}"}
+        return {"available": False, "error": f"读取模拟盘主组合失败：{exc}"}
     metrics = summary.get("metrics") or {}
     positions = summary.get("positions") or []
     net_liq = _finite(metrics.get("net_liquidation"))
     if not net_liq or net_liq <= 0 or not positions:
         return {
             "available": False,
-            "error": "当前模拟盘暂无持仓",
-            "setup_hint": "可在「持仓总览」推进模拟盘后查看组合杠杆暴露",
+            "error": "当前美股主组合暂无持仓",
+            "setup_hint": "可在「模拟盘」推进美股组合后查看组合杠杆暴露",
         }
 
     gross_long = sum(float(_finite(p.get("market_value")) or 0) for p in positions)
@@ -969,7 +969,7 @@ def _empty_placeholder_dashboard() -> dict[str, Any]:
         "funding": funding,
         "evidence": _evidence_ledger(markets, funding, personal),
         "products": rows,
-        "history": _read_history(),
+        "history": _history_read(),
         "sources": [
             {"name": "FINRA Margin Statistics", "url": FINRA_URL, "frequency": "monthly"},
             {"name": "Yahoo Finance market data", "url": "https://finance.yahoo.com/", "frequency": "delayed / daily forming bar"},

@@ -19,6 +19,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 os.environ.setdefault('TQDM_DISABLE', '1')
 
@@ -26,7 +27,8 @@ import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
 
-from core.cn_market import CN_BOARDS, latest_cn_closed_trading_day, normalize_cn_code
+from core.cn_market import CN_BOARDS, get_board_config, latest_cn_closed_trading_day, normalize_cn_code
+from core.io_utils import atomic_write_json, atomic_write_parquet
 
 warnings.filterwarnings('ignore')
 
@@ -200,6 +202,7 @@ class AStockDataStore:
         self.stocks_dir = self.root / 'stocks_a'
         self.stocks_dir.mkdir(parents=True, exist_ok=True)
         self._no_data: set[str] = set()
+        self._no_data_lock = threading.Lock()
         self._known_gaps_path = self.root / '.cn_known_gaps.json'
         self._known_gaps_lock = threading.Lock()
         self._known_gaps: dict[str, set[str]] | None = None
@@ -227,10 +230,9 @@ class AStockDataStore:
                 return
             try:
                 payload = {k: sorted(v) for k, v in sorted(self._known_gaps.items()) if v}
-                self._known_gaps_path.parent.mkdir(parents=True, exist_ok=True)
-                self._known_gaps_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
-            except Exception:
-                pass
+                atomic_write_json(self._known_gaps_path, payload, indent=2)
+            except Exception as exc:
+                _logger.warning('[CN] 写入已知停牌空洞缓存失败: %s', exc)
 
     def _record_verified_gaps(self, code: str, remaining_missing: set[date]) -> None:
         gaps = self._load_known_gaps()
@@ -263,9 +265,8 @@ class AStockDataStore:
         norm = standardize_ohlcv_df(df)
         if norm.empty:
             return
-        tmp = self.stocks_dir / f'.{key}.parquet.tmp'
-        norm.to_parquet(tmp)
-        tmp.replace(self._path(key))
+        self.stocks_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_parquet(self._path(key), norm)
 
     def peek_last_date(self, key: str) -> date | None:
         p = self._path(key)
@@ -586,7 +587,8 @@ class AStockDataStore:
         if not full_df.empty:
             self._save_local(code, full_df)
         else:
-            self._no_data.add(code)
+            with self._no_data_lock:
+                self._no_data.add(code)
         return full_df
 
     def get(
@@ -609,6 +611,8 @@ class AStockDataStore:
 
         result: dict[str, pd.DataFrame] = {}
         if auto_update:
+            with self._no_data_lock:
+                skip_no_data = set(self._no_data)
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futs = {
                     pool.submit(
@@ -621,7 +625,7 @@ class AStockDataStore:
                         backfill_history=backfill_history,
                     ): c
                     for c in norm_codes
-                    if c not in self._no_data
+                    if c not in skip_no_data
                 }
                 for fut in as_completed(futs):
                     c = futs[fut]
@@ -661,7 +665,7 @@ class AStockDataStore:
         cap_day = self._cap_closed_day(end)
 
         df = local
-        if auto_update or df is None or df.empty:
+        if auto_update:
             earliest_local = df.index[0].date() if (df is not None and not df.empty) else None
             latest_local = df.index[-1].date() if (df is not None and not df.empty) else None
             req_start_d = start_ts.date()
@@ -692,6 +696,105 @@ class AStockDataStore:
         if end_ts is not None:
             sub = sub[sub.index <= end_ts]
         return sub
+
+
+_CN_UNFILLABLE_FILE = Path(__file__).resolve().parents[1] / 'data' / '.cn_sync_unfillable.json'
+
+
+def load_cn_unfillable_for_date(
+    board: str,
+    target_date: str | None,
+    *,
+    unfillable_file: Path | None = None,
+) -> set[str]:
+    fp = unfillable_file or _CN_UNFILLABLE_FILE
+    if not target_date or not fp.exists():
+        return set()
+    try:
+        raw = json.loads(fp.read_text(encoding='utf-8'))
+        entry = raw.get(board) if isinstance(raw, dict) else None
+        if not isinstance(entry, dict) or entry.get('target_date') != target_date:
+            return set()
+        return {str(s).strip() for s in (entry.get('symbols') or []) if s}
+    except Exception:
+        return set()
+
+
+def save_cn_unfillable_for_date(
+    board: str,
+    target_date: str | None,
+    symbols: set[str],
+    *,
+    unfillable_file: Path | None = None,
+) -> None:
+    if not target_date:
+        return
+    fp = unfillable_file or _CN_UNFILLABLE_FILE
+    tmp_path: Path | None = None
+    try:
+        raw: dict = {}
+        if fp.exists():
+            try:
+                loaded = json.loads(fp.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    raw = loaded
+            except Exception:
+                raw = {}
+        raw[board] = {'target_date': target_date, 'symbols': sorted(symbols)}
+        atomic_write_json(fp, raw, indent=2)
+    except Exception:
+        pass
+
+
+def is_small_cn_unfillable_minority(remaining: int, total: int, up_to_date: int) -> bool:
+    """仅当基准最新、绝大多数标的最新且残留极少数时（典型：当日停牌），记为当期无数据豁免。"""
+    if remaining <= 0:
+        return True
+    if up_to_date <= 0:
+        return False
+    if total <= 10:
+        return remaining < total
+    return remaining <= 20 and (remaining / total) <= 0.10
+
+
+def record_cn_unfillable_after_sync(
+    board: str,
+    store: AStockDataStore | None = None,
+    *,
+    unfillable_file: Path | None = None,
+    tickers: list[str] | None = None,
+    target_day: date | None = None,
+) -> list[str]:
+    """在一次完整补齐结束后，将基准已最新但仍无当日数据的极少数标的（如当日停牌）记为当期豁免。"""
+    from core.cn_universe import get_cn_tickers
+
+    bcfg = get_board_config(board)
+    syms = list(tickers) if tickers is not None else get_cn_tickers(board, local_only=True)
+    st = store or AStockDataStore()
+    eff_day = target_day or latest_cn_closed_trading_day()
+    target_str = eff_day.isoformat()
+    bench_date = st.peek_last_date(f'_idx_{bcfg["benchmark"]}')
+    bench_ok = bench_date is not None and (eff_day - bench_date).days <= 0
+    if not bench_ok:
+        return []
+
+    up_to_date = 0
+    still_actionable: set[str] = set()
+    for code in syms:
+        last_d = st.peek_last_date(code)
+        if last_d is None:
+            still_actionable.add(code)
+            continue
+        gap_days = (eff_day - last_d).days
+        if gap_days <= 0:
+            up_to_date += 1
+        elif gap_days <= 30:
+            still_actionable.add(code)
+
+    if is_small_cn_unfillable_minority(len(still_actionable), len(syms), up_to_date):
+        save_cn_unfillable_for_date(board, target_str, still_actionable, unfillable_file=unfillable_file)
+        return sorted(still_actionable)
+    return []
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -798,18 +901,17 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
-        # 登记当期停牌/无数据豁免（避免停牌个股导致界面永远显示「A股待补」）
+        # 登记当期停牌/无数据豁免（避免停牌个股导致界面永远显示「A股待补」），并清理磁盘扫描缓存
         try:
-            from web.services import cn_sync_svc
-            unfillable = cn_sync_svc.record_cn_unfillable_after_sync(b, store=store)
+            unfillable = record_cn_unfillable_after_sync(b, store=store)
             if unfillable:
                 print(f'  当期停牌/无数据保留旧档：{len(unfillable)} 只（{", ".join(unfillable[:8])}）', flush=True)
         except Exception:
             pass
 
         try:
-            from web.services import cn_scan_svc
-            cn_scan_svc.invalidate_cn_scan_cache(b)
+            scan_cache = store.root.parent / f'.cn_scan_{b}.json'
+            scan_cache.unlink(missing_ok=True)
         except Exception:
             pass
 

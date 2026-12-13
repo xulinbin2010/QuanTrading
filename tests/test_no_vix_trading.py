@@ -16,8 +16,8 @@ from core import universe
 from core.trading import Trading
 from strategies.ema_pullback import run_ema_pullback_backtest
 from tests import backtest_rs
+from core.engine import build_us_context
 from web.api.single_backtest import router as single_bt_router
-from web.services import paper_portfolio_svc
 
 
 def _make_ohlcv(closes: list[float], volumes: list[float], idx: pd.DatetimeIndex) -> pd.DataFrame:
@@ -183,7 +183,7 @@ class NoVixTradingTests(unittest.TestCase):
             })
             self.assertEqual(resp.status_code, 400)
 
-    def test_paper_portfolio_context_excludes_vix_from_stock_data(self):
+    def test_unified_us_context_excludes_vix_from_tradable_pool(self):
         idx = pd.bdate_range('2024-01-02', periods=220)
         fake_data = {
             'SPY': _make_ohlcv(np.linspace(400.0, 430.0, 220).tolist(), [5_000_000.0] * 220, idx),
@@ -191,26 +191,20 @@ class NoVixTradingTests(unittest.TestCase):
             'NVDA': _make_ohlcv(np.linspace(100.0, 150.0, 220).tolist(), [2_000_000.0] * 220, idx),
         }
 
-        class _FakeStore:
-            def get(self, *args, **kwargs):
-                return fake_data
-
         with (
-            patch.object(paper_portfolio_svc, 'get_tickers', return_value=['NVDA']),
-            patch.object(paper_portfolio_svc, 'DataStore', return_value=_FakeStore()),
-            patch.object(paper_portfolio_svc, 'get_stock_info', return_value={'NVDA': {'market_cap_b': 2000.0, 'sector': 'Technology', 'industry': 'Semiconductors'}}),
+            patch('core.engine.runner.get_tickers', return_value=['NVDA']),
+            patch('core.engine.runner.get_stock_info', return_value={'NVDA': {'market_cap_b': 2000.0, 'sector': 'Technology', 'industry': 'Semiconductors'}}),
         ):
-            ctx = paper_portfolio_svc._prepare_rs_context(
+            ctx = build_us_context(
                 universe='sp500',
-                pool_mode='strict',
                 start_date=str(idx[200].date()),
-                held_symbols=[],
+                preloaded_data=fake_data,
                 auto_update=False,
             )
 
-        self.assertNotIn('^VIX', ctx['stock_data'])
-        self.assertNotIn('^VIX', ctx['signals'])
-        self.assertFalse(ctx['vix_close_series'].empty)
+        self.assertNotIn('^VIX', ctx.stock_data)
+        self.assertNotIn('^VIX', ctx.tradable_pool)
+        self.assertFalse(ctx.vix_close.empty)
 
 
 if __name__ == '__main__':

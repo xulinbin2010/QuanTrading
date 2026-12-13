@@ -7,95 +7,225 @@ const api = axios.create({
 
 export default api
 
-// ── 本地模拟盘（Paper Portfolio，零券商依赖）──────────────────
+// ── 策略实验室（Strategy Lab，美股 & A 股多组合统一接口）────────
 
-export type PaperStrategy = 'rs_momentum'
-export type PaperPoolMode = 'strict'
+export type LabMarket = 'us' | 'cn'
+export type LabStatus = 'running' | 'paused' | 'archived'
+export type CNBearMode = 'strict_zero' | 'light_bear' | 'off'
 
-export interface PaperAccount {
-  id: number
-  strategy: PaperStrategy
-  pool_mode: PaperPoolMode
-  universe: string
-  top_n: number
-  rebalance_days: number
+export interface LabStrategyMeta {
+  id: string
+  name: string
+  market: LabMarket
+  description: string
+  default_params: Record<string, any>
+  param_schema: {
+    key: string
+    label: string
+    type: 'int' | 'float'
+    default: number
+    min?: number
+    max?: number
+  }[]
+}
+
+export interface LabPluginMeta {
+  id: string
+  market: LabMarket
+  category: string
+  name: string
+  description: string
+  options?: { value: string; label: string }[]
+  default_config: Record<string, any>
+}
+
+export interface LabStrategiesResponse {
+  strategies: LabStrategyMeta[]
+  plugins: LabPluginMeta[]
+  us_universes: { key: string; label: string }[]
+  cn_boards: {
+    key: CNBoardKey
+    label: string
+    description: string
+    defaults: CNBoardInfo['defaults']
+  }[]
+}
+
+export interface LabPortfolioMetrics {
   initial_cash: number
+  net_liquidation: number
   cash: number
+  market_value: number
+  bullet_cash: number
+  bullet_market_value: number
+  bullet_enabled: boolean
+  unrealized_pnl: number
+  realized_pnl: number
+  bullet_realized_pnl: number
+  total_return: number
+  forward_return: number | null
+  warmup_return: number | null
+  has_warmup: boolean
+  annual_return: number
+  bench_return: number
+  excess_return: number
+  max_drawdown: number
+  sharpe: number
+  win_rate: number
+  total_closed: number
+  positions_count: number
+  regime_state: string | null
+}
+
+export interface LabBulletState {
+  enabled?: boolean
+  reserve_pct?: number
+  cash?: number
+  frozen_budget?: number
+  tranches_used?: number
+  last_buy_date?: string | null
+  entry_date?: string | null
+  realized_pnl?: number
+}
+
+export interface LabPortfolioCard {
+  id: number
+  name: string
+  market: LabMarket
+  strategy_id: string
+  strategy_name: string
+  status: LabStatus
+  is_primary: boolean
+  universe: string
+  universe_label: string
   start_date: string
+  forward_start_date: string
   last_run_date: string | null
+  plugins: Record<string, any>
+  bullet_state: LabBulletState
+  main_positions_count: number
+  bullet_positions_count: number
+  metrics: LabPortfolioMetrics
   created_at: string
   updated_at: string
 }
 
-export interface PaperPosition {
+export interface LabPosition {
   symbol: string
+  name: string
+  sleeve: 'main' | 'bullet'
   shares: number
   avg_cost: number
+  current_price: number
+  market_value: number
+  unrealized_pnl: number
+  return: number
+  weight: number
   entry_date: string
   peak_price: number
-  atr_at_entry: number | null
-  pool_name: string | null
+  stop_price: number | null
+  stop_label: string
   sector: string | null
   industry: string | null
-  cur_price: number
-  market_value: number
-  weight: number
-  unrealized_pnl: number
-  unrealized_pnl_pct: number
-  days_held: number
-  stop_price: number | null
-  stop_dist_pct: number | null
-  stop_type: string
+  pending_exit_reason: string | null
 }
 
-export interface PaperNextSignal {
+export interface LabPreviewSell {
   symbol: string
-  score: number
-  score_label: string
-  close: number
-  pool?: string | null
-  sector?: string | null
-  in_position?: boolean
+  name: string
+  sleeve: 'main' | 'bullet'
+  reason: string
 }
 
-export interface PaperSummaryResponse {
-  account: PaperAccount
+export interface LabPreviewBuy {
+  symbol: string
+  name: string
+  sleeve: 'main' | 'bullet'
+  close: number | null
+  score: number | null
+  rs_score: number | null
+  score_label: string
+  vol_ratio: number | null
+  sector: string | null
+  reason: string
+}
+
+export interface LabPortfolioDetail {
+  portfolio: {
+    id: number
+    name: string
+    market: LabMarket
+    strategy_id: string
+    strategy_name: string
+    status: LabStatus
+    is_primary: boolean
+    universe: string
+    universe_label: string
+    bench_name: string
+    start_date: string
+    forward_start_date: string
+    last_run_date: string | null
+    eval_day_counter: number
+    params: Record<string, any>
+    plugins: Record<string, any>
+    bullet_state: LabBulletState
+  }
+  metrics: LabPortfolioMetrics
+  regime: {
+    available: boolean
+    as_of?: string
+    bench_name?: string
+    bench_close?: number
+    vix?: number | null
+    spy_252d_dd?: number | null
+    bench_ret_20d?: number | null
+    breadth_pct?: number | null
+    brake?: boolean
+    bear_mode?: string
+    score?: number
+    state?: 'bull' | 'neutral' | 'bear'
+    label?: string
+    allow_new?: boolean
+    eff_max_pos?: number
+  }
+  positions: LabPosition[]
+  next_day_preview: {
+    signal_date: string
+    regime_state: string
+    regime_score: number
+    allow_new: boolean
+    eff_max_pos: number
+    slots_available: number
+    block_reason: string | null
+    sells: LabPreviewSell[]
+    buys: LabPreviewBuy[]
+  } | null
   running: boolean
   last_error: string | null
-  metrics: {
-    net_liquidation: number
-    cash: number
-    market_value: number
-    cash_pct: number
-    unrealized_pnl: number
-    realized_pnl: number
-    total_return: number
-    spy_return: number
-    excess_return: number
-    max_drawdown: number
-    positions_count: number
-    total_trades: number
-    win_rate: number
-    total_commission: number
-    as_of_date: string | null
-  }
-  positions: PaperPosition[]
-  next_signals: PaperNextSignal[]
 }
 
-export interface PaperEquityPoint {
+export interface LabEquityPoint {
   date: string
-  equity: number
-  spy_equity: number
+  net_liquidation: number
   cash: number
   market_value: number
+  bullet_cash: number
+  bullet_market_value: number
+  bullet_total: number
+  bench_equity: number | null
+  bench_close: number | null
+  regime_state: string | null
   positions_count: number
+  is_warmup: boolean
 }
 
-export interface PaperTrade {
+export interface LabTrade {
   id: number
+  portfolio_id: number
   trade_date: string
   symbol: string
+  name: string
+  sleeve: 'main' | 'bullet'
   action: 'BUY' | 'SELL'
   shares: number
   price: number
@@ -103,33 +233,207 @@ export interface PaperTrade {
   pnl: number | null
   ret: number | null
   reason: string | null
-  pool_name: string | null
+  is_warmup: number
   created_at: string
 }
 
-export const getPaperSummary = (includePreview = true) =>
-  api.get<PaperSummaryResponse>('/paper/summary', { params: { include_preview: includePreview } }).then(r => r.data)
-
-export const getPaperEquity = (limit = 500) =>
-  api.get<PaperEquityPoint[]>('/paper/equity', { params: { limit } }).then(r => r.data)
-
-export const getPaperTrades = (symbol?: string, limit = 200) =>
-  api.get<PaperTrade[]>('/paper/trades', { params: { ...(symbol ? { symbol } : {}), limit } }).then(r => r.data)
-
-export const stepPaperPortfolio = (auto_update = true) =>
-  api.post('/paper/step', { auto_update }, { timeout: 300_000 }).then(r => r.data)
-
-export const resetPaperPortfolio = (body: {
-  strategy: PaperStrategy
+export interface LabCreatePayload {
+  name: string
+  market: LabMarket
+  strategy_id: string
+  universe: string
   initial_cash: number
   start_date?: string
-  pool_mode?: PaperPoolMode
-  universe?: string
-  top_n?: number
-  rebalance_days?: number
-  auto_backfill?: boolean
-  auto_update?: boolean
-}) => api.post('/paper/reset', body, { timeout: 300_000 }).then(r => r.data)
+  params_override?: Record<string, any>
+  plugins?: Record<string, any>
+  is_primary?: boolean
+}
+
+export interface LabClonePayload {
+  name?: string
+  start_date?: string
+  initial_cash?: number
+  params_override?: Record<string, any>
+  plugins_override?: Record<string, any>
+}
+
+export interface LabPlaybookSell {
+  symbol: string
+  name: string
+  sleeve: 'main' | 'bullet'
+  shares: number
+  avg_cost: number
+  current_price: number
+  market_value: number
+  unrealized_pnl: number
+  return: number
+  entry_date: string
+  reason: string
+  deferred_from_prev: boolean
+  action_note: string
+}
+
+export interface LabPlaybookHoldingRisk {
+  symbol: string
+  name: string
+  sleeve: 'main' | 'bullet'
+  shares: number
+  avg_cost: number
+  current_price: number
+  market_value: number
+  unrealized_pnl: number
+  return: number
+  weight: number
+  entry_date: string
+  peak_price: number
+  stop_price: number | null
+  stop_label: string
+  stop_distance_pct: number | null
+  alert_level: 'triggered' | 'danger' | 'caution' | 'safe'
+  ema21: number | null
+  ema21_dist_pct: number | null
+  day_chg_pct: number | null
+  sector: string | null
+  industry: string | null
+  is_planned_sell: boolean
+  sell_reason: string | null
+}
+
+export interface LabPlaybookBuy {
+  rank: number
+  priority: 'primary' | 'backup'
+  symbol: string
+  name: string
+  sleeve: 'main' | 'bullet'
+  ref_price: number
+  max_chase_price: number | null
+  max_entry_slippage: number | null
+  suggested_shares: number
+  estimated_amount: number
+  estimated_weight: number
+  estimated_commission: number
+  initial_stop_price: number | null
+  initial_stop_pct: number | null
+  initial_stop_label: string
+  max_risk_amount: number | null
+  max_risk_nav_pct: number | null
+  score: number | null
+  rs_score: number | null
+  score_label: string
+  vol_ratio: number | null
+  reason: string
+  ema21: number | null
+  ema21_dist_pct: number | null
+  day_chg_pct: number | null
+  sector: string | null
+  sector_held_count: number
+  max_per_sector: number | null
+  industry: string | null
+  market_cap_b: number | null
+  roe: number | null
+  revenue_growth: number | null
+  debt_to_equity: number | null
+  min_buy_shares: number
+  limit_pct: number | null
+  warnings: string[]
+}
+
+export interface LabPlaybook {
+  portfolio: {
+    id: number
+    name: string
+    market: LabMarket
+    strategy_id: string
+    strategy_name: string
+    status: LabStatus
+    is_primary: boolean
+    universe: string
+    universe_label: string
+    bench_name: string
+    last_run_date: string | null
+  }
+  summary: {
+    action_level: 'act' | 'watch' | 'hold'
+    headline: string
+    subtext: string
+    signal_date: string
+    data_as_of: string
+    last_run_date: string | null
+    needs_step: boolean
+    sells_count: number
+    buys_count: number
+    actionable_buys_count: number
+    danger_holdings_count: number
+    holdings_count: number
+    slots_available: number
+    eff_max_pos: number
+    total_nav: number
+    main_nav: number
+    cash_now: number
+    estimated_sell_proceeds: number
+    available_cash_for_buys: number
+    bullet_enabled: boolean
+    bullet_cash: number
+    max_entry_slippage: number
+  }
+  regime: LabPortfolioDetail['regime'] & { block_reason?: string | null }
+  sells: LabPlaybookSell[]
+  holdings_risk: LabPlaybookHoldingRisk[]
+  buys: LabPlaybookBuy[]
+}
+
+export interface LabEarningsAlert {
+  blocked: boolean
+  block_reason: string
+  holding_badge: string
+}
+
+export const getLabStrategies = (market?: LabMarket) =>
+  api.get<LabStrategiesResponse>('/lab/strategies', { params: market ? { market } : {} }).then(r => r.data)
+
+export const listLabPortfolios = (market?: LabMarket, includeArchived = true) =>
+  api.get<{ items: LabPortfolioCard[] }>('/lab/portfolios', {
+    params: { ...(market ? { market } : {}), include_archived: includeArchived },
+  }).then(r => r.data.items)
+
+export const createLabPortfolio = (body: LabCreatePayload) =>
+  api.post<{ portfolio: any; warmup: any; detail: LabPortfolioDetail }>('/lab/portfolios', body, { timeout: 300_000 }).then(r => r.data)
+
+export const getLabPortfolioDetail = (id: number, includePreview = true) =>
+  api.get<LabPortfolioDetail>(`/lab/portfolios/${id}`, { params: { include_preview: includePreview } }).then(r => r.data)
+
+export const getLabPortfolioPlaybook = (id: number) =>
+  api.get<LabPlaybook>(`/lab/portfolios/${id}/playbook`).then(r => r.data)
+
+export const getLabEarningsAlerts = (symbols: string[]) =>
+  api.get<Record<string, LabEarningsAlert>>('/lab/earnings-alerts', {
+    params: { symbols: symbols.join(',') },
+    timeout: 45_000,
+  }).then(r => r.data)
+
+export const getLabPortfolioEquity = (id: number, limit = 1000) =>
+  api.get<LabEquityPoint[]>(`/lab/portfolios/${id}/equity`, { params: { limit } }).then(r => r.data)
+
+export const getLabPortfolioTrades = (id: number, opts?: { sleeve?: 'main' | 'bullet'; is_warmup?: number; limit?: number }) =>
+  api.get<LabTrade[]>(`/lab/portfolios/${id}/trades`, { params: opts }).then(r => r.data)
+
+export const stepLabPortfolio = (id: number) =>
+  api.post<{ step: any; detail: LabPortfolioDetail }>(`/lab/portfolios/${id}/step`, {}, { timeout: 300_000 }).then(r => r.data)
+
+export const stepAllLabPortfolios = (market?: LabMarket) =>
+  api.post('/lab/portfolios/step-all', market ? { market } : {}, { timeout: 300_000 }).then(r => r.data)
+
+export const cloneLabPortfolio = (id: number, body: LabClonePayload) =>
+  api.post<{ portfolio: any; warmup: any; detail: LabPortfolioDetail }>(`/lab/portfolios/${id}/clone`, body, { timeout: 300_000 }).then(r => r.data)
+
+export const updateLabPortfolioStatus = (id: number, status: LabStatus) =>
+  api.patch(`/lab/portfolios/${id}/status`, { status }).then(r => r.data)
+
+export const setLabPrimaryPortfolio = (id: number) =>
+  api.post(`/lab/portfolios/${id}/primary`).then(r => r.data)
+
+export const deleteLabPortfolio = (id: number) =>
+  api.delete(`/lab/portfolios/${id}`).then(r => r.data)
 
 // ── 因子 / 个股详情 ──────────────────────────────────────
 
@@ -228,6 +532,9 @@ export interface BacktestParams {
   end?: string
   universe: string
   top_n: number
+  initial_cash?: number
+  position_pct?: number
+  exit_mode?: 'legacy' | 'simple'
   min_cap_b?: number
   max_cap_b?: number
   deny_industries?: string[]
@@ -236,6 +543,8 @@ export interface BacktestParams {
   factor_params?: Record<string, Record<string, any>>
   pool_mode?: 'strict'
   strategy?: 'rs_momentum'
+  strategy_id?: string
+  plugins?: Record<string, any>
   // 止损参数覆盖（undefined = 使用 config DB 值）
   stop_loss_pct?:              number
   atr_stop_multiplier?:        number
@@ -253,6 +562,61 @@ export interface BacktestParams {
   time_stop_min_return?:       number
 }
 
+export interface PeriodBreakdownRow {
+  label: string
+  start_date: string
+  end_date: string
+  trading_days: number
+  is_partial: boolean
+  strategy_return: number
+  spy_return: number
+  excess_return: number
+  sharpe: number | null
+  max_drawdown: number
+  trades: number
+  win_rate: number | null
+}
+
+export interface PeriodBreakdownSummary {
+  total_periods: number
+  positive_return_count: number
+  positive_return_pct: number
+  beat_bench_count: number
+  beat_bench_pct: number
+  positive_sharpe_count: number
+  valid_sharpe_periods: number
+  best_period: string
+  best_return: number
+  worst_period: string
+  worst_return: number
+  worst_period_dd: number
+}
+
+export interface PeriodBreakdown {
+  granularity: 'year' | 'quarter'
+  rows: PeriodBreakdownRow[]
+  summary: PeriodBreakdownSummary | null
+}
+
+export interface BacktestHistoryItem {
+  task_id: string
+  status: string
+  created_at: string
+  universe: string
+  factors: string[]
+  exit_mode?: 'legacy' | 'simple'
+  bullet_enabled?: boolean
+  top_n?: number
+  total_return?: number | null
+  excess_return?: number | null
+  max_drawdown?: number | null
+  sharpe?: number | null
+  total_trades?: number | null
+  bt_start?: string | null
+  bt_end?: string | null
+  avg_days?: number | null
+}
+
 export const runBacktest      = (params: BacktestParams) =>
   api.post('/backtest/run', params).then(r => r.data)
 export const getBacktestStatus = (taskId: string) =>
@@ -260,7 +624,11 @@ export const getBacktestStatus = (taskId: string) =>
 export const getBacktestResult = (taskId: string) =>
   api.get(`/backtest/result/${taskId}`).then(r => r.data)
 export const getBacktestHistory = () =>
-  api.get('/backtest/history').then(r => r.data)
+  api.get<BacktestHistoryItem[]>('/backtest/history').then(r => r.data)
+export const deleteBacktestHistoryItem = (taskId: string) =>
+  api.delete(`/backtest/history/${taskId}`).then(r => r.data)
+export const clearBacktestHistory = () =>
+  api.delete('/backtest/history').then(r => r.data)
 
 export const listFactorCombos = () =>
   api.get('/backtest/combos').then(r => r.data as FactorCombo[])
@@ -279,12 +647,6 @@ export interface FactorCombo {
   created_at?: string
 }
 
-export const runWalkForward = (params: {
-  train_months: number; test_months: number
-  total_start: string; total_end?: string
-  universe: string; top_n: number
-}) => api.post('/backtest/walk-forward', params).then(r => r.data)
-
 // ── 系统配置 ──────────────────────────────────────────────
 
 export const getConfig    = () => api.get('/config').then(r => r.data)
@@ -295,7 +657,7 @@ export const reloadConfig = () => api.post('/config/reload').then(r => r.data)
 // ── 任务调度 ──────────────────────────────────────────────
 
 export interface SchedulerDataStatus {
-  us: DataFreshness
+  us: DataFreshness | null
   cn: {
     boards: Record<CNBoardKey, CNFreshness>
     needs_sync: boolean
@@ -304,11 +666,12 @@ export interface SchedulerDataStatus {
     total_missing: number
     total_unfillable?: number
     total_long_stale: number
-  }
+  } | null
   running_data_tasks: Record<string, number>
 }
 
-export const getSchedulerTasks  = () => api.get('/scheduler/tasks').then(r => r.data)
+export const getSchedulerTasks  = (market?: LabMarket) =>
+  api.get('/scheduler/tasks', { params: market ? { market } : {} }).then(r => r.data)
 export const upsertSchedulerTask = (body: object) =>
   api.post('/scheduler/tasks', body).then(r => r.data)
 export const deleteSchedulerTask = (taskId: string) =>
@@ -317,10 +680,10 @@ export const runTaskNow         = (taskId: string) =>
   api.post(`/scheduler/tasks/${taskId}/run-now`).then(r => r.data)
 export const cancelSchedulerTask = (taskId: string) =>
   api.post(`/scheduler/tasks/${taskId}/cancel`).then(r => r.data)
-export const getSchedulerDataStatus = () =>
-  api.get<SchedulerDataStatus>('/scheduler/data-status').then(r => r.data)
-export const getTaskRuns        = (taskId?: string, limit = 50) =>
-  api.get('/scheduler/runs', { params: { task_id: taskId, limit } }).then(r => r.data)
+export const getSchedulerDataStatus = (market?: LabMarket) =>
+  api.get<SchedulerDataStatus>('/scheduler/data-status', { params: market ? { market } : {} }).then(r => r.data)
+export const getTaskRuns        = (taskId?: string, limit = 50, market?: LabMarket) =>
+  api.get('/scheduler/runs', { params: { task_id: taskId, limit, ...(market ? { market } : {}) } }).then(r => r.data)
 export const getRunLog          = (runId: number) =>
   api.get(`/scheduler/runs/${runId}/log`).then(r => r.data)
 export const deleteTaskRun      = (runId: number) =>
@@ -467,6 +830,7 @@ export interface CNBacktestParams {
   rebalance_days?: number
   rotation_top_n?: number
   regime_enabled?: boolean
+  bear_mode?: CNBearMode
   breadth_override_pct?: number | null
   force_flat_in_bear?: boolean
 }
@@ -493,169 +857,3 @@ export const getCnBacktestResult = (task_id: string) =>
   api.get(`/cn/backtest/result/${task_id}`).then(r => r.data)
 export const getCnBacktestHistory = (limit = 30) =>
   api.get('/cn/backtest/history', { params: { limit } }).then(r => r.data as { items: any[] })
-
-// ── A 股本地模拟盘（当前持仓） ─────────────────────────────────
-
-export interface CNPaperAccount {
-  id: number
-  board: CNBoardKey
-  board_name: string
-  benchmark: string
-  benchmark_name: string
-  strategy: 'cn_rs_momentum' | 'cn_rotation'
-  strategy_label: string
-  initial_cash: number
-  cash: number
-  max_positions: number
-  position_pct: number
-  rebalance_days: number
-  rotation_top_n: number
-  regime_enabled: number | boolean
-  force_flat_in_bear: number | boolean
-  min_buy_shares: number
-  limit_pct: number
-  universe_count: number
-  start_date: string
-  last_run_date: string | null
-  latest_market_date: string
-  needs_step: boolean
-  net_liquidation: number
-  market_value: number
-  position_ratio: number
-  total_pnl: number
-  total_return: number
-  bench_return: number
-  excess_return: number
-  unrealized_pnl: number
-  realized_pnl: number
-  total_commission: number
-  total_trades: number
-  win_rate: number
-  max_drawdown: number
-  positions_count: number
-}
-
-export interface CNPaperPosition {
-  symbol: string
-  name: string
-  shares: number
-  avg_cost: number
-  current_price: number
-  market_value: number
-  weight: number
-  unrealized_pnl: number
-  return_pct: number
-  entry_date: string
-  days_held: number
-  peak_price: number
-  stop_price: number
-  stop_label: string
-  dist_to_stop: number
-  t1_sellable: boolean
-  suspended: boolean
-  pending_exit_reason: string | null
-}
-
-export interface CNPaperPreviewSell {
-  symbol: string
-  name: string
-  shares: number
-  current_price: number
-  return_pct: number
-  reason: string
-  deferred: boolean
-}
-
-export interface CNPaperPreviewBuy {
-  symbol: string
-  name: string
-  close: number
-  score: number
-  score_label: string
-  vol_ratio: number | null
-  reason: string
-  est_shares: number
-  min_lot_cost: number
-  affordable: boolean
-}
-
-export interface CNPaperSummaryResponse {
-  account: CNPaperAccount
-  regime: {
-    available: boolean
-    as_of?: string
-    bench_name?: string
-    bench_close?: number
-    bench_ret_20d?: number
-    breadth_pct?: number
-    brake?: boolean
-    score?: number
-    state?: 'bull' | 'neutral' | 'bear'
-    label?: string
-  }
-  positions: CNPaperPosition[]
-  next_day_preview?: {
-    signal_date: string
-    allow_new: boolean
-    eff_max_pos: number
-    slots_available: number
-    block_reason: string | null
-    sells: CNPaperPreviewSell[]
-    buys: CNPaperPreviewBuy[]
-  } | null
-  freshness?: CNFreshness | null
-  run_status?: { running: boolean; last_error: string | null }
-}
-
-export interface CNPaperEquityPoint {
-  date: string
-  net_liquidation: number
-  cash: number
-  market_value: number
-  return_pct: number
-  bench_return_pct: number
-  bench_close: number | null
-  regime_state: string | null
-  positions_count: number
-}
-
-export interface CNPaperTrade {
-  id: number
-  trade_date: string
-  symbol: string
-  name: string
-  action: 'BUY' | 'SELL'
-  shares: number
-  price: number
-  commission: number
-  pnl: number | null
-  ret: number | null
-  reason: string | null
-  created_at: string
-}
-
-export const getCnPaperSummary = (includePreview = true) =>
-  api.get<CNPaperSummaryResponse>('/cn/paper/summary', { params: { include_preview: includePreview } }).then(r => r.data)
-
-export const getCnPaperEquity = (limit = 500) =>
-  api.get<CNPaperEquityPoint[]>('/cn/paper/equity', { params: { limit } }).then(r => r.data)
-
-export const getCnPaperTrades = (symbol?: string, limit = 200) =>
-  api.get<CNPaperTrade[]>('/cn/paper/trades', { params: { ...(symbol ? { symbol } : {}), limit } }).then(r => r.data)
-
-export const stepCnPaperPortfolio = () =>
-  api.post('/cn/paper/step', {}, { timeout: 300_000 }).then(r => r.data)
-
-export const resetCnPaperPortfolio = (body: {
-  board?: CNBoardKey
-  strategy?: 'cn_rs_momentum' | 'cn_rotation'
-  initial_cash?: number
-  max_positions?: number
-  position_pct?: number
-  rebalance_days?: number
-  rotation_top_n?: number
-  regime_enabled?: boolean
-  force_flat_in_bear?: boolean
-  start_date?: string
-  auto_backfill?: boolean
-}) => api.post('/cn/paper/reset', body, { timeout: 300_000 }).then(r => r.data)

@@ -1,5 +1,6 @@
 import sqlite3
 import os
+import threading
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -17,26 +18,40 @@ class Database:
     def __init__(self):
         self.conn = None
         self.cursor = None
+        self._lock = threading.RLock()
 
     def connect(self):
-        try:
-            os.makedirs(os.path.dirname(os.path.abspath(config.DB_PATH)), exist_ok=True)
-            self.conn = sqlite3.connect(
-                config.DB_PATH,
-                check_same_thread=False,
-                detect_types=sqlite3.PARSE_DECLTYPES,
-            )
-            self.conn.isolation_level = None  # autocommit
-            self.conn.execute('PRAGMA journal_mode=WAL')
-            self.conn.execute('PRAGMA foreign_keys=ON')
-            self.cursor = self.conn.cursor()
-            self._init_db()
-            print("数据库连接成功")
-        except Exception as e:
-            print(f"数据库连接失败：{e}")
-            print("程序可以继续运行，但订单不会存库")
-            self.conn = None
-            self.cursor = None
+        with self._lock:
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(config.DB_PATH)), exist_ok=True)
+                self.conn = sqlite3.connect(
+                    config.DB_PATH,
+                    check_same_thread=False,
+                    detect_types=sqlite3.PARSE_DECLTYPES,
+                    timeout=5,
+                )
+                self.conn.isolation_level = None  # autocommit
+                self.conn.execute('PRAGMA journal_mode=WAL')
+                self.conn.execute('PRAGMA busy_timeout=5000')
+                self.conn.execute('PRAGMA foreign_keys=ON')
+                self.cursor = self.conn.cursor()
+                self._init_db()
+                print("数据库连接成功")
+            except Exception as e:
+                print(f"数据库连接失败：{e}")
+                print("程序可以继续运行，但订单不会存库")
+                self.conn = None
+                self.cursor = None
+
+    def close(self):
+        with self._lock:
+            if self.conn is not None:
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+                self.conn = None
+                self.cursor = None
 
     def _ensure_conn(self):
         if self.conn:
@@ -96,6 +111,7 @@ class Database:
                 command    TEXT NOT NULL,
                 cron_expr  TEXT,
                 enabled    INTEGER DEFAULT 1,
+                market     TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
@@ -173,6 +189,7 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_social_collection_runs_source
                 ON social_collection_runs(source, trade_date, id);
         """)
+        self._ensure_scheduled_tasks_market_column()
 
     # ---------- orders ----------
 
@@ -479,26 +496,47 @@ class Database:
 
     # ---------- scheduled_tasks ----------
 
+    def _ensure_scheduled_tasks_market_column(self):
+        if not self.cursor:
+            return
+        cols = {row[1] for row in self.cursor.execute("PRAGMA table_info(scheduled_tasks)").fetchall()}
+        if 'market' not in cols:
+            self.cursor.execute("ALTER TABLE scheduled_tasks ADD COLUMN market TEXT DEFAULT ''")
+
     def upsert_task(self, task_id: str, name: str, command: str,
-                    cron_expr: str, enabled: bool = True):
+                    cron_expr: str, enabled: bool = True, market: str | None = None):
         if not self._ensure_conn():
             return
-        self.cursor.execute("""
-            INSERT INTO scheduled_tasks (task_id, name, command, cron_expr, enabled, updated_at)
-            VALUES (?, ?, ?, ?, ?, datetime('now'))
-            ON CONFLICT(task_id) DO UPDATE SET
-                name      = excluded.name,
-                command   = excluded.command,
-                cron_expr = excluded.cron_expr,
-                enabled   = excluded.enabled,
-                updated_at = datetime('now')
-        """, (task_id, name, command, cron_expr, int(enabled)))
+        if market is None:
+            self.cursor.execute("""
+                INSERT INTO scheduled_tasks (task_id, name, command, cron_expr, enabled, updated_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(task_id) DO UPDATE SET
+                    name      = excluded.name,
+                    command   = excluded.command,
+                    cron_expr = excluded.cron_expr,
+                    enabled   = excluded.enabled,
+                    updated_at = datetime('now')
+            """, (task_id, name, command, cron_expr, int(enabled)))
+        else:
+            self.cursor.execute("""
+                INSERT INTO scheduled_tasks (task_id, name, command, cron_expr, enabled, market, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(task_id) DO UPDATE SET
+                    name      = excluded.name,
+                    command   = excluded.command,
+                    cron_expr = excluded.cron_expr,
+                    enabled   = excluded.enabled,
+                    market    = excluded.market,
+                    updated_at = datetime('now')
+            """, (task_id, name, command, cron_expr, int(enabled), market))
 
     def get_tasks(self) -> list:
         if not self._ensure_conn():
             return []
         self.cursor.execute(
-            "SELECT task_id, name, command, cron_expr, enabled, created_at, updated_at "
+            "SELECT task_id, name, command, cron_expr, enabled, created_at, updated_at, "
+            "COALESCE(market, '') AS market "
             "FROM scheduled_tasks ORDER BY created_at"
         )
         return self.cursor.fetchall()
@@ -578,7 +616,12 @@ class Database:
         """, tuple(params))
         return self.cursor.rowcount
 
-    def get_task_runs(self, task_id: str = None, limit: int = 50) -> list:
+    def get_task_runs(
+        self,
+        task_id: str = None,
+        limit: int = 50,
+        task_ids: list[str] | None = None,
+    ) -> list:
         if not self._ensure_conn():
             return []
         sql = """
@@ -588,10 +631,19 @@ class Database:
               FROM task_runs r
               LEFT JOIN scheduled_tasks t ON t.task_id = r.task_id
         """
-        params = []
+        clauses: list[str] = []
+        params: list = []
         if task_id:
-            sql += " WHERE r.task_id = ?"
+            clauses.append("r.task_id = ?")
             params.append(task_id)
+        if task_ids is not None:
+            if not task_ids:
+                return []
+            placeholders = ','.join('?' for _ in task_ids)
+            clauses.append(f"r.task_id IN ({placeholders})")
+            params.extend(task_ids)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY r.started_at DESC LIMIT ?"
         params.append(limit)
         self.cursor.execute(sql, params)

@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import ReactECharts from 'echarts-for-react'
+import { useChartTheme } from '../hooks/useChartTheme'
 import { HoverTip, TipHintIcon } from './HoverTip'
 
 export type FearGreedRating = 'extreme fear' | 'fear' | 'neutral' | 'greed' | 'extreme greed'
@@ -115,23 +116,18 @@ export default function FearGreedGauge({
 }: {
   data?: FearGreedData | null
 }) {
-  const [themeClass, setThemeClass] = useState(() => document.documentElement.className)
-  useEffect(() => {
-    const obs = new MutationObserver(() => setThemeClass(document.documentElement.className))
-    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
-    return () => obs.disconnect()
-  }, [])
+  const ct = useChartTheme()
 
   const chartColors = useMemo(() => {
     const cs = getComputedStyle(document.documentElement)
     return {
-      axis: cs.getPropertyValue('--color-slate-400').trim() || '#94a3b8',
+      axis: ct.axis,
       grid: cs.getPropertyValue('--color-slate-700').trim() || '#334155',
-      border: cs.getPropertyValue('--color-slate-600').trim() || '#475569',
+      border: ct.border,
       needle: cs.getPropertyValue('--color-slate-100').trim() || '#f1f5f9',
       pivotInner: cs.getPropertyValue('--color-slate-800').trim() || '#1e293b',
     }
-  }, [themeClass])
+  }, [ct])
 
   const score = data?.available && typeof data.score === 'number' ? Math.max(0, Math.min(100, data.score)) : null
   const activeSeg = segmentForScore(score)

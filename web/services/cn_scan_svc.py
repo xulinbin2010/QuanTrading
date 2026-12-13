@@ -186,8 +186,8 @@ def scan_cn_board(board: str = 'main', top: int = 0, force: bool = False) -> dic
     with _scan_lock:
         _scan_cache[board] = entry
     try:
-        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        _cache_file(board).write_text(json.dumps(entry, ensure_ascii=False), encoding='utf-8')
+        from core.io_utils import atomic_write_json
+        atomic_write_json(_cache_file(board), entry)
     except Exception:
         pass
 

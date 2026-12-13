@@ -7,6 +7,7 @@ import {
   scanFactors,
 } from '../api/client'
 import SymbolLink from '../components/SymbolLink'
+import { BoolIcon, RsBar } from '../components/DataCells'
 import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import { useStockChart } from '../components/StockChartProvider'
 import type { ScanUniverse } from '../api/client'
@@ -54,36 +55,6 @@ function SignalBadge({ signal }: { signal: number }) {
   if (signal === 1) return <span className="inline-block whitespace-nowrap px-1.5 py-0.5 rounded text-xs bg-green-900 text-green-300 font-medium">买入</span>
   if (signal === -1) return <span className="inline-block whitespace-nowrap px-1.5 py-0.5 rounded text-xs bg-red-900 text-red-300 font-medium">卖出</span>
   return <span className="inline-block whitespace-nowrap px-1.5 py-0.5 rounded text-xs bg-slate-700 text-slate-400">-</span>
-}
-
-function BoolIcon({ v }: { v: boolean }) {
-  return v ? <span className="text-green-400">✓</span> : <span className="text-slate-500">✗</span>
-}
-
-function RsBar({ v }: { v: number }) {
-  const pct = Math.min(Math.max((v + 0.5) / 1 * 100, 0), 100)
-  const textCls = v > 0.1
-    ? 'text-green-400'
-    : v > 0
-      ? 'text-emerald-400'
-      : v > -0.1
-        ? 'text-orange-400'
-        : 'text-red-400'
-  const barCls = v > 0.1
-    ? 'bg-green-500'
-    : v > 0
-      ? 'bg-emerald-500'
-      : v > -0.1
-        ? 'bg-orange-400'
-        : 'bg-red-500'
-  return (
-    <div className="flex items-center gap-1.5">
-      <div className="w-16 h-1.5 bg-slate-700 rounded-full overflow-hidden">
-        <div className={`h-full rounded-full ${barCls}`} style={{ width: `${pct}%` }} />
-      </div>
-      <span className={`text-xs font-mono font-medium ${textCls}`}>{(v * 100).toFixed(1)}%</span>
-    </div>
-  )
 }
 
 function CoverageBar({ label, valid, total }: { label: string; valid: number; total: number }) {
@@ -364,7 +335,7 @@ export default function MarketScan() {
           </div>
 
           <button
-            onClick={() => navigate('/scheduler')}
+            onClick={() => navigate('/us/scheduler')}
             className={`px-3 py-1.5 text-xs rounded transition-colors ${
               freshness?.needs_sync
                 ? 'bg-blue-600 hover:bg-blue-500 text-white font-medium'

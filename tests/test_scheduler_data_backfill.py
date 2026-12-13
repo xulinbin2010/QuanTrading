@@ -423,11 +423,11 @@ class SchedulerServiceReliabilityTests(unittest.TestCase):
             self.assertEqual(tasks['cn_data_update'][3], '35 15 * * 1-5')
             self.assertEqual(bool(tasks['cn_data_update'][4]), True)
 
-            self.assertIn('cn_paper_portfolio_svc --step --no-update', tasks['cn_paper_trader'][2])
+            self.assertIn('lab_svc --step --market cn --no-update', tasks['cn_paper_trader'][2])
             self.assertEqual(tasks['cn_paper_trader'][3], '50 15 * * 1-5')
             self.assertEqual(bool(tasks['cn_paper_trader'][4]), True)
 
-            self.assertIn('--no-update', tasks['paper_trader'][2])
+            self.assertIn('lab_svc --step --market us --no-update', tasks['paper_trader'][2])
             self.assertEqual(tasks['paper_trader'][3], '15 7 * * 2-6')
             self.assertEqual(bool(tasks['paper_trader'][4]), True)
 
@@ -484,6 +484,113 @@ class SchedulerServiceReliabilityTests(unittest.TestCase):
             r2 = client.post('/api/scheduler/tasks/data_update/cancel')
             self.assertEqual(r2.status_code, 200)
             self.assertEqual(r2.json()['status'], 'not_running')
+
+    def test_scheduler_market_isolation_for_tasks_runs_and_data_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, 'market_iso.db')
+            svc = self._make_svc(db_path)
+            svc._seed_defaults()
+
+            # 分别新增美股与 A 股自定义任务
+            svc.upsert_task('custom_us_job', '美股自定义', 'echo us', '0 8 * * 2-6', False, market='us')
+            svc.upsert_task('custom_cn_job', 'A股自定义', 'echo cn', '0 16 * * 1-5', False, market='cn')
+
+            us_ids = {t['task_id'] for t in svc.get_tasks(market='us')}
+            cn_ids = {t['task_id'] for t in svc.get_tasks(market='cn')}
+
+            self.assertIn('data_update', us_ids)
+            self.assertIn('paper_trader', us_ids)
+            self.assertIn('custom_us_job', us_ids)
+            self.assertIn('log_cleanup', us_ids)
+            self.assertNotIn('cn_data_update', us_ids)
+            self.assertNotIn('cn_paper_trader', us_ids)
+            self.assertNotIn('custom_cn_job', us_ids)
+
+            self.assertIn('cn_data_update', cn_ids)
+            self.assertIn('cn_paper_trader', cn_ids)
+            self.assertIn('custom_cn_job', cn_ids)
+            self.assertIn('log_cleanup', cn_ids)
+            self.assertNotIn('data_update', cn_ids)
+            self.assertNotIn('paper_trader', cn_ids)
+            self.assertNotIn('custom_us_job', cn_ids)
+
+            # 执行记录按市场严格隔离（公共 log_cleanup 两侧可见）
+            db = svc._get_db()
+            r_us = db.start_task_run('data_update')
+            db.finish_task_run(r_us, 0, 'ok')
+            r_cn = db.start_task_run('cn_data_update')
+            db.finish_task_run(r_cn, 0, 'ok')
+            r_common = db.start_task_run('log_cleanup')
+            db.finish_task_run(r_common, 0, 'ok')
+
+            us_run_ids = {r['task_id'] for r in svc.get_runs(market='us')}
+            cn_run_ids = {r['task_id'] for r in svc.get_runs(market='cn')}
+            self.assertEqual(us_run_ids, {'data_update', 'log_cleanup'})
+            self.assertEqual(cn_run_ids, {'cn_data_update', 'log_cleanup'})
+
+            # data-status 按需隔离：查 CN 绝不调用 US freshness，查 US 绝不调用 CN freshness
+            with patch('web.services.data_sync_svc.get_data_freshness') as mock_us, \
+                 patch('web.services.cn_sync_svc.get_cn_freshness') as mock_cn:
+                mock_us.return_value = {'status': 'up_to_date', 'needs_sync': False}
+                mock_cn.return_value = {'status': 'up_to_date', 'needs_sync': False, 'lag_trading_days': 0}
+
+                svc._active_tasks['data_update'] = 101
+                svc._active_tasks['cn_data_update'] = 202
+
+                res_cn = svc.get_data_status(market='cn')
+                self.assertIsNone(res_cn['us'])
+                self.assertIsNotNone(res_cn['cn'])
+                self.assertEqual(res_cn['running_data_tasks'], {'cn_data_update': 202})
+                mock_us.assert_not_called()
+                self.assertEqual(mock_cn.call_count, 3)
+
+                mock_us.reset_mock()
+                mock_cn.reset_mock()
+
+                res_us = svc.get_data_status(market='us')
+                self.assertIsNotNone(res_us['us'])
+                self.assertIsNone(res_us['cn'])
+                self.assertEqual(res_us['running_data_tasks'], {'data_update': 101})
+                mock_us.assert_called_once()
+                mock_cn.assert_not_called()
+
+            # API 非法 market 参数返回 400
+            app = FastAPI()
+            app.include_router(scheduler_router)
+            client = TestClient(app)
+            with patch('core.database.config.DB_PATH', db_path), \
+                 patch('web.api.scheduler.get_scheduler', return_value=svc):
+                self.assertEqual(client.get('/api/scheduler/tasks?market=jp').status_code, 400)
+                self.assertEqual(client.get('/api/scheduler/data-status?market=jp').status_code, 400)
+                self.assertEqual(client.get('/api/scheduler/runs?market=jp').status_code, 400)
+                r_tasks = client.get('/api/scheduler/tasks?market=cn')
+                self.assertEqual(r_tasks.status_code, 200)
+                self.assertEqual({t['task_id'] for t in r_tasks.json()}, cn_ids)
+
+                # 非法 cron 入库前拦截返回 400
+                r_bad_cron = client.post('/api/scheduler/tasks', json={
+                    'task_id': 'bad_cron_job',
+                    'name': 'Bad',
+                    'command': 'echo 1',
+                    'cron_expr': 'not a cron',
+                    'enabled': True,
+                })
+                self.assertEqual(r_bad_cron.status_code, 400)
+
+    def test_security_guards_for_cache_path_and_comparison_vix(self):
+        from web.api import comparison as comparison_api
+        from web.api import factors as factors_api
+
+        app = FastAPI()
+        app.include_router(factors_api.router)
+        app.include_router(comparison_api.router)
+        client = TestClient(app)
+
+        # 路径遍历删除缓存返回 400
+        self.assertEqual(client.delete('/api/factors/cache?universe=../../etc/passwd').status_code, 400)
+        # 股票对比禁止 ^VIX 与非法日期
+        self.assertEqual(client.get('/api/compare?symbols=NVDA,^VIX&start=2025-01-01').status_code, 400)
+        self.assertEqual(client.get('/api/compare?symbols=NVDA,SPY&start=bad-date').status_code, 400)
 
 
 class ConfigApiTests(unittest.TestCase):

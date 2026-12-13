@@ -282,9 +282,9 @@ def test_intraday_bidirectional_guard_and_limit_buy():
          patch.object(config, 'MSS_BULL_MAX_POS', 2), \
          patch.object(config, 'MSS_BEAR_MAX_POS', 2), \
          patch.object(config, 'POSITION_PCT', 0.15), \
-         patch.object(config, 'INTRADAY_MAX_GAP_UP', 0.03), \
-         patch.object(config, 'INTRADAY_MAX_GAP_DOWN', -0.03), \
-         patch.object(config, 'INTRADAY_LIMIT_BUFFER', 0.004):
+         patch.object(config, 'INTRADAY_MAX_GAP_UP', 0.03, create=True), \
+         patch.object(config, 'INTRADAY_MAX_GAP_DOWN', -0.03, create=True), \
+         patch.object(config, 'INTRADAY_LIMIT_BUFFER', 0.004, create=True):
         auto_trader._execute_inner(signals, dry_run=False, db=fake_db, conn=None, ib=ib, entries_only=True)
 
     t = trader_holder['t']
@@ -433,21 +433,17 @@ def test_confirm_fills_never_cancels_for_historical_date():
 # 5. 调度器四段式任务注册与零 ib_insync 依赖验证
 # ════════════════════════════════════════════════════════════════
 
-def test_scheduler_registers_four_ny_ib_tasks_disabled_by_default():
-    expected = {
-        'ib_premarket_preview': ('45 8 * * 1-5', '--dry-run --refresh-exits'),
-        'ib_morning_exits':     ('5 10 * * 1-5', '--run --exits-only'),
-        'ib_morning_entries':   ('15 10 * * 1-5', '--run --entries-only'),
-        'ib_confirm_fills':     ('45 10 * * 1-5', '--cancel-unfilled-buys'),
+def test_scheduler_deprecates_legacy_ib_tasks_and_keeps_broker_free():
+    legacy_ib = {
+        'ib_premarket_preview',
+        'ib_morning_exits',
+        'ib_morning_entries',
+        'ib_confirm_fills',
     }
     by_id = {t['task_id']: t for t in scheduler_svc.DEFAULT_TASKS}
-    for tid, (cron, cmd_frag) in expected.items():
-        assert tid in by_id, f'缺少任务 {tid}'
-        assert tid in scheduler_svc.NY_TASKS, f'{tid} 必须在 NY_TASKS（美东时区）'
-        assert tid not in scheduler_svc.DEPRECATED_TASK_IDS
-        assert by_id[tid]['cron_expr'] == cron
-        assert cmd_frag in by_id[tid]['command']
-        assert by_id[tid]['enabled'] is False
+    for tid in legacy_ib:
+        assert tid not in by_id, f'已下线的 IB 任务 {tid} 不应留在默认预设中'
+        assert tid in scheduler_svc.DEPRECATED_TASK_IDS, f'{tid} 应在 DEPRECATED_TASK_IDS 中自动清理'
 
 
 def test_scheduler_import_has_zero_ib_insync_dependency():

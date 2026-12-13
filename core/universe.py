@@ -94,6 +94,9 @@ def get_sp500_tickers(extra: list[str] = None, local_only: bool = False) -> list
         cached = _load_universe_cache('sp500', quiet=True)
         if cached:
             return _append_extra(cached, extra)
+        tickers = list(_BUILTIN_SP500)
+        _SOURCE_META['sp500'] = {'source': 'builtin_stale', 'as_of': None, 'cached': True, 'count': len(tickers)}
+        return _append_extra(tickers, extra)
     # Wikipedia 优先：iShares 官网 2026-07 起对 CSV 端点上了 JS bot 防护，
     # requests 直接抓取只会拿到 HTML 挑战页，IVV 降级为兜底。
     tickers = _try_wikipedia(
@@ -119,6 +122,9 @@ def get_nasdaq100_tickers(extra: list[str] = None, local_only: bool = False) -> 
         if cached:
             _set_ndx_source_meta('local_cache', None, len(cached))
             return _append_extra(cached, extra)
+        tickers = list(_BUILTIN_NDX)
+        _set_ndx_source_meta('builtin_stale', None, len(tickers))
+        return _append_extra(tickers, extra)
     tickers = _try_nasdaq100_official()
     if not tickers:
         tickers = _try_wikipedia(
@@ -252,6 +258,16 @@ def _load_stock_info_cache(ignore_ttl: bool = False) -> dict[str, dict]:
     return {}
 
 
+def _has_valid_stock_info(d: dict | None) -> bool:
+    return bool(
+        d and (
+            d.get('sector') is not None
+            or d.get('industry') is not None
+            or d.get('market_cap_b') is not None
+        )
+    )
+
+
 def get_stock_info(symbols: list[str], local_only: bool = False) -> dict[str, dict]:
     """
     返回 {symbol: {'market_cap_b': float, 'industry': str, 'sector': str, ...}}
@@ -262,20 +278,37 @@ def get_stock_info(symbols: list[str], local_only: bool = False) -> dict[str, di
     并发请求（max_workers=20），500 只约 30s，比串行快 20x。
     """
     cache_path = os.path.normpath(_STOCK_INFO_CACHE)
-    cache = _load_stock_info_cache(ignore_ttl=local_only)
+    stale_cache = _load_stock_info_cache(ignore_ttl=True)
+    if local_only:
+        return {s: _reprice_with_local(s, stale_cache[s]) for s in symbols if s in stale_cache}
 
-    if not local_only:
-        need = [s for s in symbols
-                if s not in cache
-                or not _STOCK_INFO_FIELDS.issubset(cache[s].keys())
-                or (cache[s].get('industry') is None and cache[s].get('sector') is None)]
-        if need:
-            print(f"  [信息] 并发查询 {len(need)} 只股票市值/行业（max_workers=20）...")
-            with ThreadPoolExecutor(max_workers=20) as ex:
-                futs = {ex.submit(_fetch_one_info, s): s for s in need}
-                for fut in as_completed(futs):
-                    sym, data = fut.result()
+    fresh_cache = _load_stock_info_cache(ignore_ttl=False)
+    expired = bool(stale_cache) and not fresh_cache
+    cache = dict(stale_cache)
+
+    if expired:
+        need = list(dict.fromkeys(symbols))
+    else:
+        need = [
+            s for s in symbols
+            if s not in cache
+            or not _STOCK_INFO_FIELDS.issubset(cache[s].keys())
+            or (cache[s].get('industry') is None and cache[s].get('sector') is None)
+        ]
+
+    if need:
+        print(f"  [信息] 并发查询 {len(need)} 只股票市值/行业（max_workers=20）...")
+        fetched_valid = 0
+        with ThreadPoolExecutor(max_workers=20) as ex:
+            futs = {ex.submit(_fetch_one_info, s): s for s in need}
+            for fut in as_completed(futs):
+                sym, data = fut.result()
+                if _has_valid_stock_info(data):
                     cache[sym] = data
+                    fetched_valid += 1
+                elif sym not in cache:
+                    cache[sym] = data
+        if fetched_valid > 0 or not stale_cache:
             try:
                 with open(cache_path, 'wb') as f:
                     pickle.dump({'_time': datetime.now(), 'data': cache}, f)
@@ -287,26 +320,34 @@ def get_stock_info(symbols: list[str], local_only: bool = False) -> dict[str, di
 
 
 def refresh_missing_stock_info(symbols: list[str], max_fetch: int = 80) -> int:
-    """仅补齐本地 .stock_info_cache.pkl 中完全缺失或字段不全的标的（最多 max_fetch 只）。"""
+    """仅补齐本地 .stock_info_cache.pkl 中完全缺失、字段不全或核心行业为空的标的（最多 max_fetch 只）。"""
     cache_path = os.path.normpath(_STOCK_INFO_CACHE)
     cache = _load_stock_info_cache(ignore_ttl=True)
     need = [
         s for s in symbols
-        if s not in cache or not _STOCK_INFO_FIELDS.issubset(cache[s].keys())
+        if s not in cache
+        or not _STOCK_INFO_FIELDS.issubset(cache[s].keys())
+        or (cache[s].get('industry') is None and cache[s].get('sector') is None)
     ][:max(0, int(max_fetch))]
     if not need:
         return 0
+    fetched_valid = 0
     with ThreadPoolExecutor(max_workers=20) as ex:
         futs = {ex.submit(_fetch_one_info, s): s for s in need}
         for fut in as_completed(futs):
             sym, data = fut.result()
-            cache[sym] = data
-    try:
-        with open(cache_path, 'wb') as f:
-            pickle.dump({'_time': datetime.now(), 'data': cache}, f)
-    except Exception:
-        pass
-    return len(need)
+            if _has_valid_stock_info(data):
+                cache[sym] = data
+                fetched_valid += 1
+            elif sym not in cache:
+                cache[sym] = data
+    if fetched_valid > 0 or not os.path.exists(cache_path):
+        try:
+            with open(cache_path, 'wb') as f:
+                pickle.dump({'_time': datetime.now(), 'data': cache}, f)
+        except Exception:
+            pass
+    return fetched_valid
 
 
 def get_sp500_ndx_tickers(extra: list[str] = None, local_only: bool = False) -> list[str]:
@@ -357,6 +398,7 @@ def get_russell2000_tickers(extra: list[str] = None, local_only: bool = False) -
         cached = _load_universe_cache('russell2000', quiet=True)
         if cached:
             return _append_extra(cached, extra)
+        return _append_extra([], extra)
     tickers = _try_vtwo_holdings()
     source = 'vanguard_vtwo'
     if not tickers:

@@ -4,8 +4,7 @@ import { getConfig, updateConfig, reloadConfig } from '../api/client'
 import { PageRuleTip } from '../components/HoverTip'
 
 const CONFIG_RULES = [
-  '以上参数直接作用于美股策略回测、市场扫描过滤与本地模拟盘；保存后写入 SQLite config_store 表并立即调用 config.reload() 刷新内存，无需重启服务。',
-  'A 股主板（±10%）、创业板（±20%）、科创板（±20%）拥有各自独立的参数预设，请在「A股量化」页按板块调整。',
+  '以上参数直接作用于美股策略回测、市场扫描过滤与美股模拟盘；保存后写入 SQLite config_store 表并立即调用 config.reload() 刷新内存，无需重启服务。',
 ]
 
 // 分组顺序（覆盖全部 Web 生效配置）
@@ -135,7 +134,7 @@ export default function Config() {
             <PageRuleTip title="配置生效范围" items={CONFIG_RULES} />
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
-            美股策略与模拟盘参数存储于 SQLite，修改后实时生效；A 股各板块参数在「A股量化」页独立调节
+            美股策略与模拟盘参数存储于 SQLite，修改后实时生效
           </p>
         </div>
         <div className="flex gap-2">

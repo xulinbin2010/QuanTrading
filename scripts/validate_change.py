@@ -56,7 +56,7 @@ METRICS_DEF = [
 def _run_task(task: dict) -> dict:
     """在子进程中运行一次 run_backtest，返回 {task_id, metrics, error}。"""
     try:
-        from tests.backtest_rs import run_backtest
+        from core.us_backtest import run_backtest
         result = run_backtest(
             start=task["start"],
             end=task["end"],

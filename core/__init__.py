@@ -5,8 +5,6 @@ _LAZY_EXPORTS = {
     'Account': ('.account', 'Account'),
     'Trading': ('.trading', 'Trading'),
     'Database': ('.database', 'Database'),
-    'MarketData': ('.market_data', 'MarketData'),
-    'HistoricalData': ('.historical_data', 'HistoricalData'),
     'get_sp500_tickers': ('.universe', 'get_sp500_tickers'),
 }
 

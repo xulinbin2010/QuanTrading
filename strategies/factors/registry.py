@@ -134,5 +134,30 @@ def get_registry() -> dict[str, FactorMeta]:
     return _registry
 
 
-# 向外暴露的便捷别名
-FACTOR_REGISTRY = property(lambda self: get_registry())
+def get_factor_params_from_db(key: str) -> dict:
+    """从 SQLite config_store 读取指定因子的参数覆盖值（供 strategies 与 web 共享）。"""
+    import sqlite3
+    import config
+
+    registry = get_registry()
+    meta = registry.get(key)
+    if not meta:
+        return {}
+    params = {pname: pdefault for pname, (pdefault, _, _) in meta.params.items()}
+    try:
+        conn = sqlite3.connect(config.DB_PATH, timeout=2)
+        cur = conn.cursor()
+        prefix = f'FACTOR_{key}_PARAM_'
+        cur.execute("SELECT key, value FROM config_store WHERE key LIKE ?", (prefix + '%',))
+        for row_key, row_val in cur.fetchall():
+            pname = row_key[len(prefix):]
+            if pname in meta.params:
+                _, ptype, _ = meta.params[pname]
+                try:
+                    params[pname] = ptype(row_val)
+                except Exception:
+                    pass
+        conn.close()
+    except Exception:
+        pass
+    return params

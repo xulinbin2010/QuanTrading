@@ -33,7 +33,13 @@ export function pluginBadges(card: { market: LabMarket; plugins?: Record<string,
   }
   if (card.market === 'cn') {
     const mode = plugins.cn_regime?.bear_mode as CNBearMode | undefined
-    if (mode === 'light_bear') {
+    if (mode === 'guarded_bear') {
+      out.push({
+        label: '受控轻仓',
+        cls: 'bg-emerald-900/40 text-emerald-300 border-emerald-800/70',
+        tip: '非急跌熔断的慢跌 BEAR 期允许 1 槽 Top 10% 龙头，一旦触发 20 日急跌熔断则强制 0 新仓避险',
+      })
+    } else if (mode === 'light_bear') {
       out.push({
         label: '弱市轻仓',
         cls: 'bg-sky-900/40 text-sky-300 border-sky-800/70',

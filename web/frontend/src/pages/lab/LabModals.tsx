@@ -44,7 +44,7 @@ export function CreateOrCloneModal({
     Number(cloneFrom?.params?.initial_cash ?? (initMarket === 'cn' ? 500000 : 60000)),
   )
   const [startDate, setStartDate] = useState('')
-  const [paramValues, setParamValues] = useState<Record<string, number>>(
+  const [paramValues, setParamValues] = useState<Record<string, any>>(
     cloneFrom?.params ? { ...cloneFrom.params } : {},
   )
   const [panicBulletEnabled, setPanicBulletEnabled] = useState<boolean>(
@@ -87,12 +87,16 @@ export function CreateOrCloneModal({
   const submitMut = useMutation({
     mutationFn: async () => {
       setErrMsg(null)
-      const numericOverrides: Record<string, any> = {}
+      const paramOverrides: Record<string, any> = {}
       if (selectedStrategy) {
         for (const field of selectedStrategy.param_schema) {
           const val = paramValues[field.key]
-          if (val !== undefined && !Number.isNaN(Number(val))) {
-            numericOverrides[field.key] = field.type === 'int' ? Math.round(Number(val)) : Number(val)
+          if (field.type === 'select') {
+            if (val !== undefined && val !== '') {
+              paramOverrides[field.key] = String(val)
+            }
+          } else if (val !== undefined && !Number.isNaN(Number(val))) {
+            paramOverrides[field.key] = field.type === 'int' ? Math.round(Number(val)) : Number(val)
           }
         }
       }
@@ -106,7 +110,7 @@ export function CreateOrCloneModal({
           name: name.trim() || `${cloneFrom.name} (实验)`,
           start_date: startDate || undefined,
           initial_cash: initialCash,
-          params_override: numericOverrides,
+          params_override: paramOverrides,
           plugins_override: pluginsPayload,
         })
       }
@@ -118,7 +122,7 @@ export function CreateOrCloneModal({
         universe,
         initial_cash: initialCash,
         start_date: startDate || undefined,
-        params_override: numericOverrides,
+        params_override: paramOverrides,
         plugins: pluginsPayload,
         is_primary: isPrimary,
       }
@@ -134,8 +138,8 @@ export function CreateOrCloneModal({
   })
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="bg-slate-800 border border-slate-700 rounded-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs sm:p-4">
+      <div className="bg-slate-800 sm:border border-slate-700 sm:rounded-xl w-full sm:max-w-2xl h-[92dvh] sm:h-auto sm:max-h-[90vh] overflow-y-auto shadow-2xl safe-bottom">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-700">
           <div>
             <h2 className="text-base font-semibold text-white">
@@ -185,7 +189,7 @@ export function CreateOrCloneModal({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className={`grid grid-cols-1 ${market === 'cn' ? 'sm:grid-cols-2' : ''} gap-4`}>
               <div>
                 <label className="block text-xs text-slate-400 mb-1">策略引擎</label>
                 <select
@@ -205,29 +209,23 @@ export function CreateOrCloneModal({
                 )}
               </div>
 
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">
-                  {market === 'us' ? '美股股票池' : 'A 股隔离板块'}
-                </label>
-                <select
-                  value={universe}
-                  disabled={mode === 'clone'}
-                  onChange={e => setUniverse(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-600 text-sm text-white focus:outline-none focus:border-blue-500 disabled:opacity-60"
-                >
-                  {market === 'us'
-                    ? (meta?.us_universes || []).map(u => (
-                        <option key={u.key} value={u.key}>
-                          {u.label}
-                        </option>
-                      ))
-                    : (meta?.cn_boards || []).map(b => (
-                        <option key={b.key} value={b.key}>
-                          {b.label} — {b.description}
-                        </option>
-                      ))}
-                </select>
-              </div>
+              {market === 'cn' && (
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">A 股隔离板块</label>
+                  <select
+                    value={universe}
+                    disabled={mode === 'clone'}
+                    onChange={e => setUniverse(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-600 text-sm text-white focus:outline-none focus:border-blue-500 disabled:opacity-60"
+                  >
+                    {(meta?.cn_boards || []).map(b => (
+                      <option key={b.key} value={b.key}>
+                        {b.label} — {b.description}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -310,11 +308,12 @@ export function CreateOrCloneModal({
               ) : (
                 <div className="space-y-1.5">
                   <div className="text-xs text-slate-400">A 股大盘 BEAR 期应对模式</div>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     {(
                       [
                         { v: 'strict_zero', label: '严格避险 (0仓)' },
-                        { v: 'light_bear', label: '弱市轻仓 (1槽 Top5%)' },
+                        { v: 'guarded_bear', label: '受控轻仓 (熔断0仓)' },
+                        { v: 'light_bear', label: '弱市轻仓 (1槽Top5%)' },
                         { v: 'off', label: '关闭大盘风控' },
                       ] as const
                     ).map(opt => (
@@ -345,20 +344,39 @@ export function CreateOrCloneModal({
                       <label className="block text-[11px] text-slate-400 mb-1 truncate" title={field.label}>
                         {field.label}
                       </label>
-                      <input
-                        type="number"
-                        step={field.type === 'int' ? 1 : 0.01}
-                        min={field.min}
-                        max={field.max}
-                        value={paramValues[field.key] ?? field.default}
-                        onChange={e =>
-                          setParamValues(prev => ({
-                            ...prev,
-                            [field.key]: e.target.value === '' ? field.default : Number(e.target.value),
-                          }))
-                        }
-                        className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-600 text-xs text-white focus:outline-none focus:border-blue-500"
-                      />
+                      {field.type === 'select' ? (
+                        <select
+                          value={String(paramValues[field.key] ?? field.default)}
+                          onChange={e =>
+                            setParamValues(prev => ({
+                              ...prev,
+                              [field.key]: e.target.value,
+                            }))
+                          }
+                          className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-600 text-xs text-white focus:outline-none focus:border-blue-500"
+                        >
+                          {(field.options || []).map(opt => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type="number"
+                          step={field.type === 'int' ? 1 : 0.01}
+                          min={field.min}
+                          max={field.max}
+                          value={paramValues[field.key] ?? field.default}
+                          onChange={e =>
+                            setParamValues(prev => ({
+                              ...prev,
+                              [field.key]: e.target.value === '' ? field.default : Number(e.target.value),
+                            }))
+                          }
+                          className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-600 text-xs text-white focus:outline-none focus:border-blue-500"
+                        />
+                      )}
                     </div>
                   ))}
                 </div>
@@ -415,8 +433,8 @@ export function ParamsSnapshotModal({
   onClose: () => void
 }) {
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-      <div className="bg-slate-800 border border-slate-700 rounded-xl w-full max-w-xl max-h-[85vh] overflow-y-auto shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs sm:p-4">
+      <div className="bg-slate-800 sm:border border-slate-700 sm:rounded-xl w-full sm:max-w-xl h-[85dvh] sm:h-auto sm:max-h-[85vh] overflow-y-auto shadow-2xl safe-bottom">
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-700">
           <div>
             <h3 className="text-sm font-semibold text-white">冻结参数与插件快照 · {portfolio.name}</h3>

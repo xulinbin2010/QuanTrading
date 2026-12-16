@@ -14,6 +14,7 @@ from core.cn_data_store import AStockDataStore
 from core.cn_market import classify_cn_board, get_board_config, is_cn_tradable_code, normalize_cn_code
 from core.cn_regime import latest_cn_regime_snapshot
 from core.cn_universe import get_cn_names, get_cn_tickers, get_cn_universe_meta
+from strategies.cn_n_wave import CNNWaveStrategy
 from strategies.cn_rotation import compute_rotation_scores
 from strategies.cn_rs_momentum import CNRsMomentumStrategy
 
@@ -48,7 +49,7 @@ def invalidate_cn_scan_cache(board: str | None = None) -> None:
 def _bench_sig(board: str) -> str | None:
     bcfg = get_board_config(board)
     last_d = AStockDataStore().peek_last_date(f'_idx_{bcfg["benchmark"]}')
-    return last_d.isoformat() if last_d else None
+    return f'{last_d.isoformat()}:v3' if last_d else None
 
 
 def scan_cn_board(board: str = 'main', top: int = 0, force: bool = False) -> dict:
@@ -124,6 +125,14 @@ def scan_cn_board(board: str = 'main', top: int = 0, force: bool = False) -> dic
     )
     strat.set_benchmark(bench_close)
 
+    n_strat = CNNWaveStrategy(
+        board=board,
+        entry_mode='auto',
+        rs_period=int(dflt['rs_period']),
+        avoid_limit_up_pct=float(dflt['avoid_limit_up_pct']),
+    )
+    n_strat.set_benchmark(bench_close)
+
     # 轮动评分（取最新共同截面日）
     rot_list = compute_rotation_scores(
         stock_data,
@@ -139,6 +148,8 @@ def scan_cn_board(board: str = 'main', top: int = 0, force: bool = False) -> dic
         try:
             sig_df = strat.generate_signals(df)
             last = sig_df.iloc[-1]
+            n_df = n_strat.generate_signals(df)
+            n_last = n_df.iloc[-1]
             rot_rank, rot_item = rot_map.get(code, (None, {}))
             rows.append({
                 'symbol': code,
@@ -154,6 +165,11 @@ def scan_cn_board(board: str = 'main', top: int = 0, force: bool = False) -> dic
                 'not_crashed': bool(last['not_crashed']),
                 'not_limit_up': bool(last['not_limit_up']),
                 'signal': int(last['signal']),
+                'n_wave_signal': int(n_last['signal']),
+                'n_wave_lag': int(n_last['gene_lag']),
+                'n_wave_watch_lag': int(n_last['watch_lag']),
+                'n_wave_tag': str(n_last['n_entry_tag']),
+                'n_wave_score': round(float(n_last['rank_score']), 4),
                 'rotation_score': rot_item.get('composite'),
                 'rotation_rank': rot_rank,
                 'rs_5d': rot_item.get('rs_5d'),
@@ -175,6 +191,8 @@ def scan_cn_board(board: str = 'main', top: int = 0, force: bool = False) -> dic
         'universe_count': len(tickers),
         'total_scanned': len(rows),
         'buy_count': sum(1 for r in rows if r['signal'] == 1),
+        'n_wave_count': sum(1 for r in rows if r.get('n_wave_signal') == 1),
+        'n_wave_watch_count': sum(1 for r in rows if r.get('n_wave_signal') != 1 and (r.get('n_wave_watch_lag') or 0) > 0),
         'as_of': str(pd.Timestamp(eval_date).date()),
         'elapsed_seconds': elapsed,
         'source_meta': get_cn_universe_meta(board),

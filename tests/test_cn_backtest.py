@@ -240,6 +240,50 @@ class CNBacktestEngineTests(unittest.TestCase):
             self.assertGreaterEqual(p['qty'], 200)
             self.assertEqual(p['qty'] % 100, 0)
 
+    def test_cn_n_wave_backtest_integration_and_default_12d_time_stop(self):
+        idx = pd.bdate_range('2024-01-02', periods=130)
+        bench_c = np.linspace(3200.0, 3500.0, 130)
+        bench_df = _make_cn_df(bench_c.tolist(), [1e8] * 130, idx)
+
+        c = np.linspace(15.0, 17.0, 130)
+        o = c * 0.996
+        h = c * 1.01
+        l = c * 0.99
+        v = np.full(130, 1_000_000.0)
+        # 第 85 天首板，86~88 缩量回踩，89 放量反包触发 T+1(第90天)买入，之后横盘满 12 个交易日触发紧凑时间止损
+        c[84] = 16.0
+        o[85], l[85], c[85], h[85], v[85] = 16.08, 16.02, 17.60, 17.60, 2_600_000.0
+        o[86:89] = [17.40, 17.10, 16.95]
+        c[86:89] = [17.15, 16.90, 17.05]
+        h[86:89] = [17.50, 17.20, 17.15]
+        l[86:89] = [17.00, 16.80, 16.85]
+        v[86:89] = [1_300_000.0, 1_000_000.0, 900_000.0]
+        o[89], l[89], c[89], h[89], v[89] = 17.10, 17.05, 17.75, 17.85, 1_500_000.0
+        # 第 90 天起横盘在 17.80（未达 +3% 门槛），验证 12 交易日时间止损卖出
+        o[90:] = 17.80
+        c[90:] = 17.80
+        h[90:] = 17.90
+        l[90:] = 17.70
+
+        preloaded = {
+            '600888': _make_cn_df(c.tolist(), v.tolist(), idx, opens=o.tolist(), highs=h.tolist(), lows=l.tolist()),
+        }
+        res = cn_backtest.run_cn_backtest(
+            board='main',
+            strategy='cn_n_wave',
+            bear_mode='guarded_bear',
+            start=str(idx[70].date()),
+            end=str(idx[-1].date()),
+            initial_cash=500_000.0,
+            preloaded_data=preloaded,
+            preloaded_bench=bench_df,
+            preloaded_names={'600888': 'N字测试股'},
+        )
+        self.assertEqual(res['params']['strategy'], 'cn_n_wave')
+        self.assertEqual(res['params']['time_stop_days'], 12)
+        self.assertEqual(res['params']['bear_mode'], 'guarded_bear')
+        self.assertTrue(any(t['symbol'] == '600888' and t['exit_reason'] == '时间止损' for t in res['trades']))
+
 
 class CNWebApiTests(unittest.TestCase):
     def test_cn_api_endpoints(self):

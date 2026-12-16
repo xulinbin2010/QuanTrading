@@ -1,0 +1,24 @@
+{
+  "name": "QuanTrading 个人量化",
+  "short_name": "QuanTrading",
+  "description": "个人美股与A股日线波段量化决策、风控与策略实验室平台",
+  "start_url": "/us",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}

@@ -193,7 +193,7 @@ class LabDatabase:
             if us_acc is not None:
                 u = dict(us_acc)
                 strat = 'rs_momentum' if u.get('strategy') in (None, '', 'ai_momentum', 'rs_momentum') else str(u['strategy'])
-                univ = 'sp500+ndx' if (u.get('universe') or '').lower() in ('', 'ai') else str(u['universe'])
+                univ = 'sp500+ndx' if (u.get('universe') or '').lower() in ('', 'ai', 'sp500', 'nasdaq100', 'ndx') else str(u['universe'])
                 params_json = json.dumps(snapshot_us_default_params(), ensure_ascii=False)
                 plugins_json = json.dumps({
                     'panic_bullet': {'enabled': False, 'reserve_pct': 0.10},

@@ -18,7 +18,7 @@ export function LabEquityChart({
   hasWarmup: boolean
 }) {
   const ref = useRef<HTMLDivElement | null>(null)
-  const { isLight } = useChartTheme()
+  const { isLight, accent, accentAreaTop, accentAreaBottom } = useChartTheme()
 
   useEffect(() => {
     if (!ref.current) return
@@ -48,12 +48,12 @@ export function LabEquityChart({
         data: navs,
         showSymbol: false,
         smooth: 0.15,
-        lineStyle: { width: 2.5, color: '#f97316' },
-        itemStyle: { color: '#f97316' },
+        lineStyle: { width: 2.5, color: accent },
+        itemStyle: { color: accent },
         areaStyle: {
           color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-            { offset: 0, color: 'rgba(249, 115, 22, 0.22)' },
-            { offset: 1, color: 'rgba(249, 115, 22, 0.01)' },
+            { offset: 0, color: accentAreaTop },
+            { offset: 1, color: accentAreaBottom },
           ]),
         },
         markArea:
@@ -166,7 +166,7 @@ export function LabEquityChart({
       ro.disconnect()
       chart.dispose()
     }
-  }, [points, market, benchName, forwardStartDate, hasWarmup, isLight])
+  }, [points, market, benchName, forwardStartDate, hasWarmup, isLight, accent, accentAreaTop, accentAreaBottom])
 
   if (points.length === 0) {
     return (

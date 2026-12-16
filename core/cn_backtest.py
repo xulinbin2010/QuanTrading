@@ -18,7 +18,7 @@ from core.cn_market import get_board_config
 from core.engine import DailyPortfolioEngine, PortfolioState, build_cn_context
 from strategies.registry import build_engine_bundle, snapshot_cn_default_params
 
-VALID_CN_STRATEGIES = ('cn_rs_momentum', 'cn_rotation')
+VALID_CN_STRATEGIES = ('cn_rs_momentum', 'cn_rotation', 'cn_n_wave')
 
 
 def _clean_float(val: float, default: float = 0.0) -> float:
@@ -41,7 +41,7 @@ def run_cn_backtest(
     atr_stop_floor: float | None = None,
     trail_activate_pct: float | None = None,
     trail_stop_pct: float | None = None,
-    time_stop_days: int = 20,
+    time_stop_days: int | None = None,
     time_stop_min_return: float = 0.03,
     rs_period: int | None = None,
     breakout_proximity_pct: float = 0.05,
@@ -49,6 +49,9 @@ def run_cn_backtest(
     avoid_limit_up_pct: float | None = None,
     rebalance_days: int | None = None,
     rotation_top_n: int | None = None,
+    n_entry_mode: str | None = None,
+    max_pullback_days: int | None = None,
+    shrink_vol_ratio: float | None = None,
     regime_enabled: bool = True,
     bear_mode: str | None = None,
     breadth_override_pct: float | None = None,
@@ -79,6 +82,12 @@ def run_cn_backtest(
     eff_avoid_lup = float(avoid_limit_up_pct if avoid_limit_up_pct is not None else dflt['avoid_limit_up_pct'])
     eff_rebalance = int(rebalance_days if rebalance_days is not None else dflt['rebalance_days'])
     eff_rot_top_n = int(rotation_top_n if rotation_top_n is not None else dflt['rotation_top_n'])
+    eff_time_stop = int(
+        time_stop_days if time_stop_days is not None else (12 if strategy == 'cn_n_wave' else 20)
+    )
+    eff_n_entry_mode = str(n_entry_mode or 'auto')
+    eff_max_pullback = int(max_pullback_days if max_pullback_days is not None else 10)
+    eff_shrink_ratio = float(shrink_vol_ratio if shrink_vol_ratio is not None else 0.60)
     eff_bear_mode = bear_mode if bear_mode is not None else ('strict_zero' if regime_enabled else 'off')
 
     if start:
@@ -126,7 +135,10 @@ def run_cn_backtest(
         'avoid_limit_up_pct': eff_avoid_lup,
         'rebalance_days': eff_rebalance,
         'rotation_top_n': eff_rot_top_n,
-        'time_stop_days': time_stop_days,
+        'n_entry_mode': eff_n_entry_mode,
+        'max_pullback_days': eff_max_pullback,
+        'shrink_vol_ratio': eff_shrink_ratio,
+        'time_stop_days': eff_time_stop,
         'time_stop_min_return': time_stop_min_return,
         'max_entry_slippage': max_entry_slippage,
         'comm_rate': comm_rate,
@@ -274,6 +286,10 @@ def run_cn_backtest(
             'rs_period': eff_rs_period,
             'rebalance_days': eff_rebalance,
             'rotation_top_n': eff_rot_top_n,
+            'n_entry_mode': eff_n_entry_mode,
+            'max_pullback_days': eff_max_pullback,
+            'shrink_vol_ratio': eff_shrink_ratio,
+            'time_stop_days': eff_time_stop,
             'regime_enabled': bool(eff_bear_mode != 'off'),
             'bear_mode': eff_bear_mode,
             'breadth_override_pct': float(breadth_override_pct) if breadth_override_pct is not None else None,

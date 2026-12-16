@@ -18,6 +18,15 @@ export default function StockChartModal({ symbol, onClose }: {
   const isCnStock = /^\d{6}$/.test(symbol)
   const [activeTab, setActiveTab] = useState<'tech' | 'analyst'>('tech')
   const [years, setYears] = useState<1 | 2>(1)
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 640 : false,
+  )
+
+  useEffect(() => {
+    const onResize = () => setIsMobile(window.innerWidth < 640)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
 
   useEffect(() => {
     setActiveTab('tech')
@@ -70,8 +79,8 @@ export default function StockChartModal({ symbol, onClose }: {
     },
     legend: { data: ['K线', 'EMA7', 'EMA21'], textStyle: { color: chartColors.axis }, top: 0 },
     grid: [
-      { left: 60, right: 20, top: 30, bottom: 120 },
-      { left: 60, right: 20, top: '70%', bottom: 40 },
+      { left: isMobile ? 44 : 60, right: isMobile ? 10 : 20, top: 30, bottom: 112 },
+      { left: isMobile ? 44 : 60, right: isMobile ? 10 : 20, top: '72%', bottom: 38 },
     ],
     xAxis: [
       { type: 'category', data: data.ohlcv.map((d: any) => d.date), axisLabel: { color: chartColors.axis, fontSize: 10 }, axisLine: { lineStyle: { color: chartColors.track } }, gridIndex: 0 },
@@ -83,7 +92,7 @@ export default function StockChartModal({ symbol, onClose }: {
     ],
     dataZoom: [
       { type: 'inside', xAxisIndex: [0, 1], zoomOnMouseWheel: true, moveOnMouseMove: true },
-      { type: 'slider', xAxisIndex: [0, 1], bottom: 8, height: 20, left: 60, right: 20,
+      { type: 'slider', xAxisIndex: [0, 1], bottom: 8, height: 20, left: isMobile ? 44 : 60, right: isMobile ? 10 : 20,
         showDetail: false, showDataShadow: false, brushSelect: false,
         borderColor: chartColors.track, backgroundColor: chartColors.grid,
         handleStyle: { color: chartColors.axis, borderColor: chartColors.axis } },
@@ -112,11 +121,11 @@ export default function StockChartModal({ symbol, onClose }: {
         })),
       },
     ],
-  } : {}, [data, chartColors])
+  } : {}, [data, chartColors, isMobile])
 
   const rsOption = data ? {
     backgroundColor: 'transparent',
-    grid: { left: 60, right: 20, top: 10, bottom: 30 },
+    grid: { left: isMobile ? 44 : 60, right: isMobile ? 10 : 20, top: 10, bottom: 28 },
     xAxis: { type: 'category', data: data.factors.map((f: any) => f.date), axisLabel: { color: chartColors.axis, fontSize: 10 }, axisLine: { lineStyle: { color: chartColors.track } } },
     yAxis: { axisLabel: { color: chartColors.axis, fontSize: 10, formatter: (v: number) => (v * 100).toFixed(0) + '%' }, splitLine: { lineStyle: { color: chartColors.grid } } },
     series: [{
@@ -152,29 +161,36 @@ export default function StockChartModal({ symbol, onClose }: {
     : ''
 
   return (
-    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50" onClick={onClose}>
-      <div className="bg-slate-800 rounded-xl border border-slate-700 w-[920px] max-h-[90vh] flex flex-col" onClick={e => e.stopPropagation()}>
+    <div className="fixed inset-0 bg-black/60 flex items-end sm:items-center justify-center sm:p-4 z-50" onClick={onClose}>
+      <div className="bg-slate-800 sm:rounded-xl sm:border border-slate-700 w-full sm:w-[920px] sm:max-w-[96vw] h-[100dvh] sm:h-auto sm:max-h-[90vh] flex flex-col safe-bottom" onClick={e => e.stopPropagation()}>
 
         {/* 标题栏 */}
-        <div className="flex items-center justify-between px-5 py-3 border-b border-slate-700 shrink-0">
-          <div>
-            <div className="text-white font-semibold">
+        <div className="flex items-center justify-between gap-2 px-3.5 sm:px-5 py-3 border-b border-slate-700 shrink-0">
+          <div className="min-w-0">
+            <div className="text-white font-semibold truncate">
               {data?.info?.name && <span>{data.info.name} </span>}
               <span className="font-mono text-sm text-slate-400">{symbol}</span>
-              <span className="text-slate-500 text-sm font-normal"> — 个股详情</span>
+              <span className="hidden sm:inline text-slate-500 text-sm font-normal"> — 个股详情</span>
             </div>
-            {positioning && <div className="text-sm text-slate-400 mt-0.5">{positioning}</div>}
+            {positioning && <div className="text-xs sm:text-sm text-slate-400 mt-0.5 truncate">{positioning}</div>}
           </div>
-          <button onClick={onClose} className="text-slate-400 hover:text-white text-lg leading-none">✕</button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭弹窗"
+            className="p-2 -mr-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-700 text-lg leading-none shrink-0"
+          >
+            ✕
+          </button>
         </div>
 
         {/* Tab 栏 */}
-        <div className="flex border-b border-slate-700 shrink-0">
+        <div className="flex items-center border-b border-slate-700 shrink-0 overflow-x-auto no-scrollbar">
           {TABS.map(t => (
             <button
               key={t.key}
               onClick={() => setActiveTab(t.key)}
-              className={`px-5 py-2.5 text-sm font-medium transition-colors border-b-2 -mb-px ${
+              className={`px-3.5 sm:px-5 py-2.5 text-sm font-medium whitespace-nowrap transition-colors border-b-2 -mb-px ${
                 activeTab === t.key
                   ? 'border-blue-500 text-blue-400'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -184,14 +200,14 @@ export default function StockChartModal({ symbol, onClose }: {
             </button>
           ))}
           {activeTab === 'tech' && (
-            <div className="ml-auto flex items-center gap-1 px-4" role="group" aria-label="K 线时间范围">
+            <div className="ml-auto flex items-center gap-1 px-2.5 sm:px-4 shrink-0" role="group" aria-label="K 线时间范围">
               {([1, 2] as const).map(range => (
                 <button
                   key={range}
                   type="button"
                   aria-pressed={years === range}
                   onClick={() => setYears(range)}
-                  className={`rounded border px-2.5 py-1 text-sm transition-colors ${years === range
+                  className={`rounded border px-2 sm:px-2.5 py-1 text-xs sm:text-sm whitespace-nowrap transition-colors ${years === range
                     ? 'border-blue-500 bg-slate-700 text-slate-100'
                     : 'border-transparent text-slate-300 hover:bg-slate-700 hover:text-slate-100'}`}
                 >
@@ -203,7 +219,7 @@ export default function StockChartModal({ symbol, onClose }: {
         </div>
 
         {/* 内容区（可滚动） */}
-        <div className="overflow-y-auto flex-1 p-5">
+        <div className="overflow-y-auto flex-1 p-3.5 sm:p-5">
 
           {/* ── Tab 1：技术分析 ── */}
           {activeTab === 'tech' && (
@@ -225,7 +241,7 @@ export default function StockChartModal({ symbol, onClose }: {
                     )}
 
                     {/* 技术指标状态（现价/今日涨幅/YTD 置于首三格） */}
-                    <div className="grid grid-cols-7 gap-1.5">
+                    <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-7 gap-1.5">
                       {[
                         { label: '现价',  value: <span className="font-mono text-xs text-slate-200">{_lastBar?.close ?? '—'}</span> },
                         { label: '今日',  value: <FmtPct v={lastChg} decimals={2} /> },
@@ -246,7 +262,7 @@ export default function StockChartModal({ symbol, onClose }: {
                     {hasFundamental && (
                       <div>
                         <div className="text-xs text-slate-400 mb-2 font-medium">基本面快照（最新）</div>
-                        <div className="grid grid-cols-4 gap-2">
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                           {[
                             { label: '营收增长',      key: 'revenue_growth',  render: (v: any) => <FmtPct v={v} /> },
                             { label: '盈利增长',      key: 'earnings_growth', render: (v: any) => <FmtPct v={v} /> },
@@ -268,7 +284,7 @@ export default function StockChartModal({ symbol, onClose }: {
                     {/* K 线 */}
                     <div>
                       <div className="mb-2 text-xs text-slate-400">K 线（含 EMA7 / EMA21）</div>
-                      <ReactECharts key={years} option={klineOption} style={{ height: 320 }} notMerge />
+                      <ReactECharts key={`${years}-${isMobile}`} option={klineOption} style={{ height: isMobile ? 260 : 320 }} notMerge />
                     </div>
 
                     {/* RS 走势 */}

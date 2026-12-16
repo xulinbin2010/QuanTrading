@@ -35,14 +35,23 @@ type ConnParam = {
   readonly: boolean
 }
 
+const CONN_LABELS: Record<string, string> = {
+  DB_PATH: '数据库文件路径',
+}
+
 function SQLiteCard({ params }: { params: ConnParam[] }) {
   return (
     <div className="bg-slate-800 rounded-lg border border-slate-700 p-4">
-      <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-3">🗄 SQLite 数据库</div>
+      <div className="text-sm font-semibold text-slate-200 mb-3">🗄 SQLite 数据库</div>
       <div className="space-y-2">
         {params.map(p => (
-          <div key={p.key} className="flex items-center justify-between gap-3 text-sm py-1">
-            <span className="text-slate-400 font-mono text-xs">{p.key}</span>
+          <div key={p.key} className="flex flex-wrap items-center justify-between gap-3 py-1">
+            <div className="flex flex-wrap items-baseline gap-2 min-w-0">
+              <span className="text-sm font-medium text-slate-100">{CONN_LABELS[p.key] ?? p.key}</span>
+              <code className="text-[11px] font-mono text-slate-400 bg-slate-900/50 border border-slate-700/70 px-1.5 py-0.5 rounded">
+                {p.key}
+              </code>
+            </div>
             <span className="text-slate-300 font-mono text-xs bg-slate-700/50 px-2 py-0.5 rounded truncate">{p.value}</span>
           </div>
         ))}
@@ -180,20 +189,25 @@ export default function Config() {
           const [titleColor, borderColor] = meta.color.split(' ')
           return (
             <div key={cat} className={`bg-slate-800 rounded-lg border ${borderColor} p-4`}>
-              <div className={`text-xs font-semibold uppercase tracking-wider mb-0.5 ${titleColor}`}>
+              <div className={`text-sm font-semibold mb-0.5 ${titleColor}`}>
                 {meta.label}
               </div>
               <div className="text-xs text-slate-400 mb-3">{meta.desc}</div>
-              <div className="space-y-2.5">
+              <div className="divide-y divide-slate-700/40">
                 {grouped[cat].map((p: Param) => {
                   const curVal = edits[p.key] ?? String(p.value)
                   const isChanged = curVal !== String(p.value)
                   return (
-                    <div key={p.key} className="grid grid-cols-[1fr_auto] items-center gap-3">
-                      <div className="min-w-0">
-                        <span className="text-xs font-mono text-slate-200">{p.key}</span>
-                        <span className="text-xs text-slate-400 ml-2">
-                          {p.description}（默认 {String(p.default)}）
+                    <div key={p.key} className="grid grid-cols-[1fr_auto] items-center gap-3 py-2 first:pt-0 last:pb-0">
+                      <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                        <span className="text-sm font-medium text-slate-100 leading-snug">
+                          {p.description || p.key}
+                        </span>
+                        <code className="text-[11px] font-mono text-slate-400 bg-slate-900/50 border border-slate-700/70 px-1.5 py-0.5 rounded">
+                          {p.key}
+                        </code>
+                        <span className="text-xs text-slate-400">
+                          默认 {String(p.default)}
                         </span>
                       </div>
                       {p.type === 'bool' ? (
@@ -226,10 +240,13 @@ export default function Config() {
                   const rawReserve = 1 - n * p
                   const warn = rawReserve < -1e-9
                   return (
-                    <div className="grid grid-cols-[1fr_auto] items-center gap-3 pt-2 border-t border-slate-700/60">
-                      <div className="min-w-0">
-                        <span className="text-xs font-mono text-slate-300">CASH_RESERVE_PCT</span>
-                        <span className="text-xs text-slate-400 ml-2">= 1 − MAX_POSITIONS × POSITION_PCT（自动派生）</span>
+                    <div className="grid grid-cols-[1fr_auto] items-center gap-3 pt-2.5">
+                      <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                        <span className="text-sm font-medium text-slate-100 leading-snug">保留现金比例</span>
+                        <code className="text-[11px] font-mono text-slate-400 bg-slate-900/50 border border-slate-700/70 px-1.5 py-0.5 rounded">
+                          CASH_RESERVE_PCT
+                        </code>
+                        <span className="text-xs text-slate-400">= 1 − MAX_POSITIONS × POSITION_PCT（自动派生）</span>
                       </div>
                       <span className={`w-24 text-right text-sm font-mono ${warn ? 'text-red-400 font-semibold' : 'text-slate-300'}`}>
                         {warn ? '超出100%!' : (Math.max(0, rawReserve) * 100).toFixed(1) + '%'}

@@ -11,8 +11,8 @@ import SymbolLink from '../components/SymbolLink'
 import { BoolIcon } from '../components/DataCells'
 import { queryKeys } from '../api/queryKeys'
 
-type ViewMode = 'rs' | 'rotation'
-type QuickFilter = 'all' | 'buy' | 'uptrend'
+type ViewMode = 'rs' | 'n_wave' | 'rotation'
+type QuickFilter = 'all' | 'buy' | 'n_wave' | 'uptrend'
 
 const CN_SCAN_RULES = [
   '三板块严格独立计算 RS 与轮动排名：主板（±10%，沪深300）、创业板（±20%，创业板指）、科创板（±20%，科创50），默认剔除 ST/*ST 与北交所。',
@@ -33,9 +33,17 @@ const CN_SCAN_TIPS = {
     title: '周期动能轮动视角',
     body: '在当前板块内对 5 项因子做横截面 z-score 标准化并映射至 0–10 分综合排名：20日超额收益（30%）+ 60日超额收益（25%）+ 5日超额收益（15%）+ 20日对数趋势平滑度 R²（15%）+ 近3日/20日量能比（15%）。',
   },
+  nWaveMode: {
+    title: '首板回踩 N 字视角',
+    body: '筛选过去 2~10 日内出现放量真换手首板/起爆阳线、洗盘期缩量至首板量 60% 以下且收盘不破首板开盘价，并于最新交易日右侧转阳点火（主板/科创放量反包突破，创业板缩量回踩站回 EMA7）的二波候选股。',
+  },
   buyFilter: {
-    title: '买入信号生成规则',
+    title: 'RS 买入信号生成规则',
     body: 'T 日收盘同时满足 6 项条件触发「买入」：① RS 得分 > 0；② 趋势多头（收盘 > EMA21、EMA7 > EMA21 且收盘 > MA60）；③ 突破蓄势（收盘 ≥ 60 日高点 × 95%）；④ 放量确认（量比 ≥ 1.2x）；⑤ 距 60 日高点回撤未超 25%；⑥ 未逼近涨停（主板 < 9.5%，双创 < 19%）。',
+  },
+  nWaveFilter: {
+    title: '首板 N 字二波信号规则',
+    body: '同时满足：① 近 2~10 日有放量首板/起爆基因（非一字板、前 20 日未透支、站上 MA60）；② 洗盘期收盘严守首板开盘价且出现 ≤60% 缩量；③ T 日收阳未涨停、RS > 0，且触发板块对应右侧点火（放量反包 / 回踩转阳）。',
   },
   uptrendFilter: {
     title: '趋势多头筛选',
@@ -66,8 +74,12 @@ const CN_SCAN_TIPS = {
     body: '当日成交量 ≥ 近 20 日均量的 1.2 倍。',
   },
   colSignal: {
-    title: '交易信号（买入 / 背离）',
+    title: 'RS 交易信号（买入 / 背离）',
     body: '「买入」需同时满足 RS > 0、多头、突破、放量、回撤 ≤ 25% 且未逼近涨停 6 项条件；不满足买入但出现「创新高缩量（量比 ≤ 0.7x）」或「连续 2 日低于 EMA21」时标记为「背离」预警。',
+  },
+  colNWave: {
+    title: '首板回踩 N 字形态',
+    body: '触发二波买点时显示紫色「T-k 放量反包 / 回踩转阳」（k 为距首板起爆日的交易日数）；若近期已出现合格首板且回踩未跌破首板开盘价、但尚未右侧点火，则显示琥珀色「蓄势 T-k」供盯盘跟踪。',
   },
 } as const
 
@@ -112,6 +124,7 @@ export default function CNScanner() {
   const rows = useMemo(() => {
     let list: any[] = [...(scanData?.rows ?? [])]
     if (quickFilter === 'buy') list = list.filter(r => r.signal === 1)
+    else if (quickFilter === 'n_wave') list = list.filter(r => r.n_wave_signal === 1)
     else if (quickFilter === 'uptrend') list = list.filter(r => r.uptrend)
 
     const kw = search.trim().toLowerCase()
@@ -125,6 +138,14 @@ export default function CNScanner() {
 
     if (viewMode === 'rotation') {
       list.sort((a, b) => (b.rotation_score ?? -1) - (a.rotation_score ?? -1))
+    } else if (viewMode === 'n_wave') {
+      list.sort(
+        (a, b) =>
+          Number(b.n_wave_signal === 1) - Number(a.n_wave_signal === 1) ||
+          Number((b.n_wave_watch_lag ?? 0) > 0) - Number((a.n_wave_watch_lag ?? 0) > 0) ||
+          (b.n_wave_score ?? -99) - (a.n_wave_score ?? -99) ||
+          (b.rs_score ?? -99) - (a.rs_score ?? -99)
+      )
     } else {
       list.sort((a, b) => Number(b.signal === 1) - Number(a.signal === 1) || (b.rs_score ?? -99) - (a.rs_score ?? -99))
     }
@@ -245,6 +266,14 @@ export default function CNScanner() {
                   RS 趋势动量
                 </button>
               </HoverTip>
+              <HoverTip title={CN_SCAN_TIPS.nWaveMode.title} body={CN_SCAN_TIPS.nWaveMode.body}>
+                <button
+                  onClick={() => setViewMode('n_wave')}
+                  className={`px-2.5 py-1 text-xs rounded ${viewMode === 'n_wave' ? 'bg-blue-600 text-white' : 'text-slate-300'}`}
+                >
+                  首板回踩N字
+                </button>
+              </HoverTip>
               <HoverTip title={CN_SCAN_TIPS.rotMode.title} body={CN_SCAN_TIPS.rotMode.body}>
                 <button
                   onClick={() => setViewMode('rotation')}
@@ -257,7 +286,8 @@ export default function CNScanner() {
 
             {[
               { key: 'all' as QuickFilter, label: `全部 (${scanData?.total_scanned ?? 0})`, tip: null },
-              { key: 'buy' as QuickFilter, label: `买入信号 (${scanData?.buy_count ?? 0})`, tip: CN_SCAN_TIPS.buyFilter },
+              { key: 'buy' as QuickFilter, label: `RS信号 (${scanData?.buy_count ?? 0})`, tip: CN_SCAN_TIPS.buyFilter },
+              { key: 'n_wave' as QuickFilter, label: `N字信号 (${scanData?.n_wave_count ?? 0})`, tip: CN_SCAN_TIPS.nWaveFilter },
               { key: 'uptrend' as QuickFilter, label: '趋势多头', tip: CN_SCAN_TIPS.uptrendFilter },
             ].map(f => {
               const btn = (
@@ -311,7 +341,8 @@ export default function CNScanner() {
                   { label: '突破', tip: CN_SCAN_TIPS.colBreakout },
                   { label: '多头', tip: CN_SCAN_TIPS.colUptrend },
                   { label: '放量', tip: CN_SCAN_TIPS.colVolSurge },
-                  { label: '信号', tip: CN_SCAN_TIPS.colSignal },
+                  { label: 'RS信号', tip: CN_SCAN_TIPS.colSignal },
+                  { label: 'N字形态', tip: CN_SCAN_TIPS.colNWave },
                 ].map(col => (
                   <th key={col.label} className="text-left px-3 py-2 font-medium">
                     {col.tip ? (
@@ -358,11 +389,24 @@ export default function CNScanner() {
                       <span className="text-slate-500">—</span>
                     )}
                   </td>
+                  <td className="px-3 py-2">
+                    {r.n_wave_signal === 1 ? (
+                      <span className="px-2 py-0.5 rounded bg-purple-900/40 text-purple-300 border border-purple-800/70 font-medium whitespace-nowrap">
+                        T-{r.n_wave_lag} {r.n_wave_tag || 'N字'}
+                      </span>
+                    ) : (r.n_wave_watch_lag ?? 0) > 0 ? (
+                      <span className="px-2 py-0.5 rounded bg-amber-900/30 text-amber-300 border border-amber-800/60 whitespace-nowrap">
+                        蓄势 T-{r.n_wave_watch_lag}
+                      </span>
+                    ) : (
+                      <span className="text-slate-500">—</span>
+                    )}
+                  </td>
                 </tr>
               ))}
               {!rows.length && !scanErr && (
                 <tr>
-                  <td colSpan={11} className="px-4 py-8 text-center text-slate-400">
+                  <td colSpan={12} className="px-4 py-8 text-center text-slate-400">
                     {isFetching ? '扫描中...' : '暂无符合条件的股票'}
                   </td>
                 </tr>

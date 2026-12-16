@@ -197,6 +197,18 @@ class TestBacktestServiceAndRoutes(unittest.TestCase):
         self.assertFalse(hasattr(backtest_svc, 'submit_walk_forward'))
         self.assertFalse(os.path.exists('tests/walk_forward.py'))
 
+    def test_backtest_api_rejects_single_us_universe(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from web.api.backtest import router
+
+        app = FastAPI()
+        app.include_router(router)
+        client = TestClient(app)
+        for bad_u in ('sp500', 'nasdaq100', 'ndx'):
+            resp = client.post('/api/backtest/run', json={'period': '1y', 'universe': bad_u, 'top_n': 6})
+            self.assertEqual(resp.status_code, 400)
+
 
 if __name__ == '__main__':
     unittest.main()

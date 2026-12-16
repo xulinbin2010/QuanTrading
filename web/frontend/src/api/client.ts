@@ -11,7 +11,8 @@ export default api
 
 export type LabMarket = 'us' | 'cn'
 export type LabStatus = 'running' | 'paused' | 'archived'
-export type CNBearMode = 'strict_zero' | 'light_bear' | 'off'
+export type CNBearMode = 'strict_zero' | 'guarded_bear' | 'light_bear' | 'off'
+export type CNNEntryMode = 'auto' | 'breakout' | 'pullback' | 'combo'
 
 export interface LabStrategyMeta {
   id: string
@@ -22,10 +23,11 @@ export interface LabStrategyMeta {
   param_schema: {
     key: string
     label: string
-    type: 'int' | 'float'
-    default: number
+    type: 'int' | 'float' | 'select'
+    default: number | string
     min?: number
     max?: number
+    options?: { value: string; label: string }[]
   }[]
 }
 
@@ -437,7 +439,8 @@ export const deleteLabPortfolio = (id: number) =>
 
 // ── 因子 / 个股详情 ──────────────────────────────────────
 
-export type ScanUniverse = 'sp500+ndx+russell2000' | 'sp500+ndx' | 'sp500' | 'nasdaq100' | 'russell2000'
+export const US_CORE_UNIVERSE = 'sp500+ndx' as const
+export type ScanUniverse = typeof US_CORE_UNIVERSE
 
 export interface MarketStatus {
   phase: 'weekend' | 'holiday' | 'premarket' | 'intraday' | 'closing' | 'closed'
@@ -495,12 +498,11 @@ export interface ScanResult {
   updated_at?: string; elapsed_seconds?: number
   sources?: Record<string, { source: string; as_of?: string; cached: boolean; count?: number }>
 }
-export const getUniverses  = () => api.get<ScanUniverse[]>('/factors/universes').then(r => r.data)
-export const getTickers    = (universe: string) =>
+export const getTickers    = (universe: string = US_CORE_UNIVERSE) =>
   api.get('/factors/tickers', { params: { universe } }).then(r => r.data)
-export const scanFactors   = (universe: ScanUniverse, top = 100, force = false) =>
+export const scanFactors   = (universe: ScanUniverse = US_CORE_UNIVERSE, top = 100, force = false) =>
   api.get<ScanResult>('/factors/scan', { params: { universe, top, force } }).then(r => r.data)
-export const getDataFreshness = (universe: ScanUniverse | string = 'sp500+ndx') =>
+export const getDataFreshness = (universe: ScanUniverse | string = US_CORE_UNIVERSE) =>
   api.get<DataFreshness>('/factors/freshness', { params: { universe } }).then(r => r.data)
 export const startDataSync = (body: {
   universe: string
@@ -738,7 +740,7 @@ export const getLeverageDashboard = (force = false) =>
 // ── A 股分板块量化（选股扫描 + 策略回测）──────────────────
 
 export type CNBoardKey = 'main' | 'chinext' | 'star'
-export type CNStrategyKey = 'cn_rs_momentum' | 'cn_rotation'
+export type CNStrategyKey = 'cn_rs_momentum' | 'cn_rotation' | 'cn_n_wave'
 
 export interface CNBoardInfo {
   key: CNBoardKey
@@ -829,6 +831,10 @@ export interface CNBacktestParams {
   rs_period?: number
   rebalance_days?: number
   rotation_top_n?: number
+  n_entry_mode?: CNNEntryMode
+  max_pullback_days?: number
+  shrink_vol_ratio?: number
+  time_stop_days?: number
   regime_enabled?: boolean
   bear_mode?: CNBearMode
   breadth_override_pct?: number | null

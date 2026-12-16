@@ -27,29 +27,26 @@ class UniverseTests(unittest.TestCase):
             with patch.object(u, '_EXTRA_TICKERS_FILE', str(path)), \
                  patch.object(u, 'get_sp500_tickers', return_value=['AAPL', 'MSFT']), \
                  patch.object(u, 'get_nasdaq100_tickers', return_value=['MSFT', 'NVDA']), \
-                 patch.object(u, 'get_russell2000_tickers', return_value=['SMALL']), \
                  patch.object(u, '_SOURCE_META', {}):
-                self.assertEqual(u.get_tickers('sp500+ndx+russell2000'), ['AAPL','MSFT','NVDA','SMALL','ZZZ'])
+                self.assertEqual(u.get_tickers('sp500+ndx'), ['AAPL', 'MSFT', 'NVDA', 'ZZZ'])
                 self.assertEqual(path.read_bytes(), before)
-                self.assertEqual(u.get_tickers('sp500'), ['AAPL','MSFT','ZZZ'])
+                self.assertEqual(u.get_tickers(), ['AAPL', 'MSFT', 'NVDA', 'ZZZ'])
 
-    def test_missing_child_rejects_partial_combination(self):
-        with patch.object(u, 'get_sp500_tickers', return_value=['A']), \
-             patch.object(u, 'get_nasdaq100_tickers', return_value=[]), \
-             patch.object(u, 'get_russell2000_tickers', return_value=['B']):
-            with self.assertRaises(ValueError): u.get_broad_tickers()
+    def test_single_and_removed_universes_are_rejected(self):
+        for bad in ('sp500', 'nasdaq100', 'ndx', 'ai', 'russell2000', 'iwm', 'sp500+ndx+russell2000'):
+            with self.assertRaises(ValueError):
+                u.get_tickers(bad)
+            with self.assertRaises(ValueError):
+                u.get_universe_sources(bad)
 
-    def test_source_cache_and_unavailable_child(self):
-        with tempfile.TemporaryDirectory() as d, patch.object(u, '_UNIVERSE_CACHE_DIR', d), \
-             patch.object(u, '_try_vtwo_holdings', return_value=[]), \
-             patch.object(u, '_try_iwm_holdings', return_value=[]):
-            u._save_universe_cache('russell2000', ['SMALL'], 'vanguard_vtwo')
-            self.assertEqual(u.get_russell2000_tickers(), ['SMALL'])
-            meta=u.get_universe_sources('russell2000')['russell2000']
-            self.assertTrue(meta['cached']); self.assertTrue(meta['as_of'])
-            self.assertEqual(meta['source'], 'vanguard_vtwo')
-            Path(d,'russell2000.json').unlink()
-            with self.assertRaises(ValueError): u.get_russell2000_tickers()
+    def test_source_cache_roundtrip_for_sp500(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(u, '_UNIVERSE_CACHE_DIR', d):
+            u._save_universe_cache('sp500', ['AAPL', 'MSFT'], 'wikipedia')
+            self.assertEqual(u._load_universe_cache('sp500'), ['AAPL', 'MSFT'])
+            meta = u.get_universe_sources('sp500+ndx')['sp500']
+            self.assertTrue(meta['cached'])
+            self.assertTrue(meta['as_of'])
+            self.assertEqual(meta['source'], 'wikipedia')
 
 
 class PriceExtractionTests(unittest.TestCase):
@@ -99,39 +96,39 @@ class ScanTests(unittest.TestCase):
             entered.set();release.wait(3);raise ValueError('source failed')
         existing = {t.ident for t in threading.enumerate()}
         with patch.object(f,'_do_scan',side_effect=fail):
-            first=f.scan_factors('test',100)
+            first=f.scan_factors('sp500+ndx',100)
             self.assertTrue(first['scanning']);self.assertTrue(entered.wait(1))
             release.set()
             # Wait on actual worker completion, not timing guesses.
             for t in threading.enumerate():
                 if t.ident not in existing:t.join(3)
-            result=f.scan_factors('test',100)
+            result=f.scan_factors('sp500+ndx',100)
             self.assertFalse(result['scanning']);self.assertEqual(result['status'],'error')
             self.assertIn('source failed',result['error'])
         with patch.object(f,'_do_scan',return_value={'rows':[{'symbol':'A'}],'total':1,'universe_count':1}):
-            retry=f.scan_factors('test',100,force=True)
+            retry=f.scan_factors('sp500+ndx',100,force=True)
             self.assertTrue(retry['scanning'])
             for t in threading.enumerate():
                 if t.ident not in existing:t.join(3)
-            ready=f.scan_factors('test',100)
+            ready=f.scan_factors('sp500+ndx',100)
             self.assertEqual(ready['status'],'ready');self.assertIsNone(ready['error'])
             self.assertEqual(ready['rows'],[{'symbol':'A'}])
 
     def test_failed_refresh_retains_old_and_top_is_per_request(self):
         rows=[{'symbol':str(i)} for i in range(5)]
-        f._scan_cache['test']={'ts':0,'data':{'rows':rows,'total':5}}
+        f._scan_cache['sp500+ndx']={'ts':0,'data':{'rows':rows,'total':5}}
         with patch.object(f,'_do_scan',side_effect=ValueError('failed')):
-            f._run_scan('test',0)
-        result=f.scan_factors('test',2)
+            f._run_scan('sp500+ndx',0)
+        result=f.scan_factors('sp500+ndx',2)
         self.assertEqual(len(result['rows']),2);self.assertEqual(result['total'],5)
         self.assertEqual(result['status'],'error')
-        self.assertEqual(len(f._scan_cache['test']['data']['rows']),5)
+        self.assertEqual(len(f._scan_cache['sp500+ndx']['data']['rows']),5)
 
     def test_stale_disk_result_is_retained_after_failed_refresh(self):
         entry={'ts':0,'data':{'rows':[{'symbol':'OLD'}],'total':1,'universe_count':1}}
-        f._write_file_cache('test',entry)
-        f._scan_errors['test']='offline'
-        result=f.scan_factors('test',100)
+        f._write_file_cache('sp500+ndx',entry)
+        f._scan_errors['sp500+ndx']='offline'
+        result=f.scan_factors('sp500+ndx',100)
         self.assertEqual(result['rows'],entry['data']['rows'])
         self.assertEqual(result['status'],'error')
         self.assertFalse(result['scanning'])

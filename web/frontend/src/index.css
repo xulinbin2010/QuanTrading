@@ -7,6 +7,7 @@
 button {
   cursor: pointer;
   user-select: none;
+  touch-action: manipulation;
   transition: transform 0.1s ease, opacity 0.12s ease;
 }
 
@@ -19,11 +20,12 @@ button:not(:disabled):active {
   opacity: 0.75;
 }
 
-/* ── 全局主题色：将 Tailwind blue 全部替换为橘黄色 ─────────────
+/* ── 全局主题色（主强调色）：通过 --color-blue-* 统一驱动全站
    所有 bg-blue-* / text-blue-* / border-blue-* / focus:border-blue-*
-   均自动变为橙色，无需修改任何组件文件。
+   默认活力橙，支持右上角切换：orange / blue / emerald / cyan / violet
    ────────────────────────────────────────────────────────────── */
-:root {
+:root,
+html[data-accent="orange"] {
   --color-blue-50:  #fff7ed;
   --color-blue-100: #ffedd5;
   --color-blue-200: #fed7aa;
@@ -35,6 +37,67 @@ button:not(:disabled):active {
   --color-blue-800: #9a3412;
   --color-blue-900: #7c2d12;
   --color-blue-950: #431407;
+  --accent-tag-bg-dark: rgba(249, 115, 22, 0.16);
+}
+
+html[data-accent="blue"] {
+  --color-blue-50:  #eff6ff;
+  --color-blue-100: #dbeafe;
+  --color-blue-200: #bfdbfe;
+  --color-blue-300: #93c5fd;
+  --color-blue-400: #60a5fa;
+  --color-blue-500: #3b82f6;
+  --color-blue-600: #2563eb;
+  --color-blue-700: #1d4ed8;
+  --color-blue-800: #1e40af;
+  --color-blue-900: #1e3a8a;
+  --color-blue-950: #172554;
+  --accent-tag-bg-dark: rgba(59, 130, 246, 0.18);
+}
+
+html[data-accent="emerald"] {
+  --color-blue-50:  #ecfdf5;
+  --color-blue-100: #d1fae5;
+  --color-blue-200: #a7f3d0;
+  --color-blue-300: #6ee7b7;
+  --color-blue-400: #34d399;
+  --color-blue-500: #10b981;
+  --color-blue-600: #059669;
+  --color-blue-700: #047857;
+  --color-blue-800: #065f46;
+  --color-blue-900: #064e3b;
+  --color-blue-950: #022c22;
+  --accent-tag-bg-dark: rgba(16, 185, 129, 0.16);
+}
+
+html[data-accent="cyan"] {
+  --color-blue-50:  #ecfeff;
+  --color-blue-100: #cffafe;
+  --color-blue-200: #a5f3fc;
+  --color-blue-300: #67e8f9;
+  --color-blue-400: #22d3ee;
+  --color-blue-500: #06b6d4;
+  --color-blue-600: #0891b2;
+  --color-blue-700: #0e7490;
+  --color-blue-800: #155e75;
+  --color-blue-900: #164e63;
+  --color-blue-950: #083344;
+  --accent-tag-bg-dark: rgba(6, 182, 212, 0.16);
+}
+
+html[data-accent="violet"] {
+  --color-blue-50:  #f5f3ff;
+  --color-blue-100: #ede9fe;
+  --color-blue-200: #ddd6fe;
+  --color-blue-300: #c4b5fd;
+  --color-blue-400: #a78bfa;
+  --color-blue-500: #8b5cf6;
+  --color-blue-600: #7c3aed;
+  --color-blue-700: #6d28d9;
+  --color-blue-800: #5b21b6;
+  --color-blue-900: #4c1d95;
+  --color-blue-950: #2e1065;
+  --accent-tag-bg-dark: rgba(139, 92, 246, 0.18);
 }
 
 body {
@@ -43,11 +106,25 @@ body {
   background-color: #0f172a;
   color: #e2e8f0;
   -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  overflow-x: clip;
 }
 
 #root {
   width: 100%;
-  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+/* 移动端底部安全区与隐藏横向滚动条辅助类 */
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 ::-webkit-scrollbar {
@@ -307,7 +384,7 @@ html.night input, html.night select, html.night textarea {
 html.night ::-webkit-scrollbar-track { background: #eeede9; }
 html.night ::-webkit-scrollbar-thumb { background: #b8b6b0; border-radius: 3px; }
 
-/* 实心主色/危险按钮在浅色主题下保持纯白文字（#ea580c / #dc2626 上 #ffffff 满足 WCAG AA） */
+/* 实心主色/危险按钮在浅色主题下保持纯白文字（均满足 WCAG AA） */
 html.day .bg-blue-600,
 html.night .bg-blue-600,
 html.day .bg-blue-500,
@@ -319,10 +396,80 @@ html.night .bg-red-700 {
   --color-white: #ffffff;
 }
 
+/* 浅色主题（day / night）下的多主题色 WCAG AA 覆写（特异性高于 html.day / html.night） */
+html.day[data-accent="orange"],
+html.night[data-accent="orange"] {
+  --color-blue-950: #fff7ed;
+  --color-blue-900: #fff7ed;
+  --color-blue-800: #fed7aa;
+  --color-blue-700: #c2410c;
+  --color-blue-600: #ea580c;
+  --color-blue-500: #f97316;
+  --color-blue-400: #c2410c;
+  --color-blue-300: #9a3412;
+}
+
+html.day[data-accent="blue"],
+html.night[data-accent="blue"] {
+  --color-blue-950: #eff6ff;
+  --color-blue-900: #eff6ff;
+  --color-blue-800: #bfdbfe;
+  --color-blue-700: #1d4ed8;
+  --color-blue-600: #2563eb;
+  --color-blue-500: #1d4ed8;
+  --color-blue-400: #1d4ed8;
+  --color-blue-300: #1e40af;
+}
+
+html.day[data-accent="emerald"],
+html.night[data-accent="emerald"] {
+  --color-blue-950: #ecfdf5;
+  --color-blue-900: #ecfdf5;
+  --color-blue-800: #a7f3d0;
+  --color-blue-700: #047857;
+  --color-blue-600: #047857;
+  --color-blue-500: #059669;
+  --color-blue-400: #047857;
+  --color-blue-300: #065f46;
+}
+
+html.day[data-accent="cyan"],
+html.night[data-accent="cyan"] {
+  --color-blue-950: #ecfeff;
+  --color-blue-900: #ecfeff;
+  --color-blue-800: #a5f3fc;
+  --color-blue-700: #0e7490;
+  --color-blue-600: #0e7490;
+  --color-blue-500: #0891b2;
+  --color-blue-400: #0e7490;
+  --color-blue-300: #155e75;
+}
+
+html.day[data-accent="violet"],
+html.night[data-accent="violet"] {
+  --color-blue-950: #f5f3ff;
+  --color-blue-900: #f5f3ff;
+  --color-blue-800: #ddd6fe;
+  --color-blue-700: #6d28d9;
+  --color-blue-600: #7c3aed;
+  --color-blue-500: #6d28d9;
+  --color-blue-400: #6d28d9;
+  --color-blue-300: #5b21b6;
+}
+
 /* DatePicker 触发按钮在浅色主题下与 input/select 保持纯白一致 */
 html.day .datepicker-trigger,
 html.night .datepicker-trigger {
   background-color: #ffffff;
+}
+
+/* HoverTip 浮窗在浅色主题（day / night）下增强与纯白卡片的边界层次及文字对比度（WCAG AAA） */
+html.day .hover-tip-popover,
+html.night .hover-tip-popover {
+  background-color: #ffffff;
+  border-color: #94a3b8;
+  color: #1e293b;
+  box-shadow: 0 12px 28px -4px rgba(15, 23, 42, 0.18), 0 4px 10px -2px rgba(15, 23, 42, 0.10);
 }
 
 
@@ -350,17 +497,17 @@ html.night .datepicker-trigger {
   color: var(--color-slate-400, #94a3b8);
 }
 
-/* 选中 —— 深色模式默认（与全站暖橙主色统一） */
+/* 选中 —— 深色模式默认（跟随当前主题色） */
 .factor-tag-selected {
   border: 1px solid var(--color-blue-500, #f97316);
-  background: rgba(249, 115, 22, 0.16);
-  color: #fed7aa;
+  background: var(--accent-tag-bg-dark, rgba(249, 115, 22, 0.16));
+  color: var(--color-blue-200, #fed7aa);
 }
 .factor-tag-selected .factor-tag-key {
-  color: #fdba74;
+  color: var(--color-blue-300, #fdba74);
 }
 .factor-tag-selected .factor-tag-signal {
-  color: #fdba74;
+  color: var(--color-blue-300, #fdba74);
 }
 
 /* 未选中 —— 浅色主题（day / night 共用） */
@@ -385,16 +532,16 @@ html.night .factor-tag-signal {
   color: var(--color-slate-500);
 }
 
-/* 选中 —— 浅色主题 */
+/* 选中 —— 浅色主题（跟随当前主题色） */
 html.day .factor-tag-selected,
 html.night .factor-tag-selected {
   border-color: var(--color-blue-500);
-  background: #ffedd5;
-  color: #9a3412;
+  background: var(--color-blue-100);
+  color: var(--color-blue-300);
 }
 html.day .factor-tag-selected .factor-tag-key,
 html.night .factor-tag-selected .factor-tag-key {
-  color: #c2410c;
+  color: var(--color-blue-400);
 }
 html.day .group-card,
 html.night .group-card {
@@ -450,7 +597,7 @@ html.night .group-card .gc-flow {
 
 html.day .factor-tag-selected .factor-tag-signal,
 html.night .factor-tag-selected .factor-tag-signal {
-  color: #c2410c;
+  color: var(--color-blue-400);
 }
 
 /* AI 追踪「实盘分(entry_score)」列 —— 浅色主题：深色调的浅绿字/深绿底在浅底上不可读，改深绿字 + 浅绿底 */

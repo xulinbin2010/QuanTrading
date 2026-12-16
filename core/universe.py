@@ -1,6 +1,6 @@
 """
-股票池管理。优先从 Wikipedia 拉最新成分股，失败则用内置列表。
-支持：S&P 500 / NASDAQ-100 / Russell 2000 / 双池和三池合并 / AI池
+股票池管理。优先从 Wikipedia / Nasdaq 官方拉最新成分股，失败则回退本地缓存或内置列表。
+美股对外统一固定为核心合并池 sp500+ndx（S&P 500 + NASDAQ-100 + data/extra_tickers.txt 自选扩展）。
 """
 import io
 import os
@@ -11,6 +11,23 @@ import pandas as pd
 import yfinance as yf
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+US_CORE_UNIVERSE = 'sp500+ndx'
+US_CORE_UNIVERSE_LABEL = '美股核心池'
+
+
+def normalize_us_universe(universe: str | None = US_CORE_UNIVERSE) -> str:
+    """校验美股股票池标识：对外仅允许固定核心池 'sp500+ndx'。"""
+    if universe is None or str(universe).strip() == '':
+        return US_CORE_UNIVERSE
+    key = str(universe).strip().lower()
+    # 兼容 query string 未转义 '+' 被 HTTP 解码为空格的情况（sp500+ndx -> sp500 ndx）
+    if key in (US_CORE_UNIVERSE, 'sp500 ndx'):
+        return US_CORE_UNIVERSE
+    raise ValueError(
+        f"美股股票池已固定为 '{US_CORE_UNIVERSE}'（标普500 + 纳指100 + 自选扩展），不支持 '{universe}'"
+    )
+
 
 # ── 不可交易参考符号（仅作市场参考参数，禁止选股/回测/模拟/下单）────────
 NON_TRADABLE_SYMBOLS: frozenset[str] = frozenset({
@@ -368,51 +385,9 @@ def get_sp500_ndx_tickers(extra: list[str] = None, local_only: bool = False) -> 
     return filter_tradable_symbols(combined)
 
 
-def get_broad_tickers(extra: list[str] = None, local_only: bool = False) -> list[str]:
-    if local_only:
-        pools = [
-            get_sp500_tickers(local_only=True),
-            get_nasdaq100_tickers(local_only=True),
-            get_russell2000_tickers(local_only=True),
-        ]
-    else:
-        pools = [get_sp500_tickers(), get_nasdaq100_tickers(), get_russell2000_tickers()]
-    if any(not pool for pool in pools) or any(_SOURCE_META.get(name, {}).get('source') == 'builtin_stale' for name in ('sp500', 'nasdaq100', 'russell2000')):
-        raise ValueError('三池合并失败：存在无可用成分的子池')
-    return _append_extra(list(dict.fromkeys(t for pool in pools for t in pool)), extra)
-
-
-def get_universe_sources(universe: str) -> dict:
-    if universe.lower() == 'ai':
-        universe = 'sp500+ndx'
-    names = {'sp500+ndx+russell2000': ['sp500', 'nasdaq100', 'russell2000'],
-             'sp500+ndx': ['sp500', 'nasdaq100'], 'ndx': ['nasdaq100'],
-             'iwm': ['russell2000']}.get(universe, [universe])
-    return {name: dict(_SOURCE_META.get(name, {})) for name in names}
-
-
-def get_russell2000_tickers(extra: list[str] = None, local_only: bool = False) -> list[str]:
-    """Russell 2000 成分股。主源 Vanguard VTWO 持仓 API（iShares IWM 已被 bot 防护挡住，降级兜底），
-    成功后写 data/universe_cache/russell2000.json，全部失败时回退本地缓存。无内置列表。"""
-    if local_only:
-        cached = _load_universe_cache('russell2000', quiet=True)
-        if cached:
-            return _append_extra(cached, extra)
-        return _append_extra([], extra)
-    tickers = _try_vtwo_holdings()
-    source = 'vanguard_vtwo'
-    if not tickers:
-        tickers = _try_iwm_holdings()
-        source = 'ishares_iwm'
-    if tickers:
-        _save_universe_cache('russell2000', tickers, source)
-    else:
-        tickers = _load_universe_cache('russell2000')
-    if not tickers:
-        raise ValueError(
-            "Russell 2000 股票池获取失败（Vanguard VTWO / iShares IWM 均失败，且无本地缓存）"
-        )
-    return _append_extra(tickers, extra)
+def get_universe_sources(universe: str = US_CORE_UNIVERSE) -> dict:
+    normalize_us_universe(universe)
+    return {name: dict(_SOURCE_META.get(name, {})) for name in ('sp500', 'nasdaq100')}
 
 
 _EXTRA_TICKERS_FILE = os.path.normpath(
@@ -437,33 +412,12 @@ def load_extra_tickers() -> list[str]:
     return tickers
 
 
-def get_tickers(universe: str = 'sp500', extra: list[str] = None, local_only: bool = False) -> list[str]:
-    """统一入口，按名称选择股票池。自动合并 data/extra_tickers.txt 中的自定义股票。"""
-    if universe.lower() == 'ai':
-        import warnings
-        warnings.warn(
-            "主观股票池 'ai' 已下线，已自动回退为客观指数核心池 'sp500+ndx'",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        print("  [提示] 主观股票池 'ai' 已下线，自动回退为客观指数池 'sp500+ndx'")
-        universe = 'sp500+ndx'
+def get_tickers(universe: str = US_CORE_UNIVERSE, extra: list[str] = None, local_only: bool = False) -> list[str]:
+    """统一入口，获取美股固定核心池（S&P 500 + NASDAQ-100 + data/extra_tickers.txt）。"""
+    universe = normalize_us_universe(universe)
 
-    mapping = {
-        'sp500+ndx+russell2000': get_broad_tickers,
-        'sp500+ndx':   get_sp500_ndx_tickers,
-        'sp500':       get_sp500_tickers,
-        'nasdaq100':   get_nasdaq100_tickers,
-        'ndx':         get_nasdaq100_tickers,
-        'russell2000': get_russell2000_tickers,
-        'iwm':         get_russell2000_tickers,
-    }
-    fn = mapping.get(universe.lower())
-    if fn is None:
-        raise ValueError(f"未知股票池：{universe}，可选：sp500+ndx+russell2000 / sp500+ndx / sp500 / nasdaq100 / russell2000")
-
-    # 先获取基础股票池（不含 file extra）；仅在 local_only=True 时显式透传，保持兼容既有 mock
-    base = fn(extra=extra, local_only=True) if local_only else fn(extra=extra)
+    # 先获取基础合并股票池（不含 file extra）；仅在 local_only=True 时显式透传，保持兼容既有 mock
+    base = get_sp500_ndx_tickers(extra=extra, local_only=True) if local_only else get_sp500_ndx_tickers(extra=extra)
     base_set = set(base)
 
     # 加载并去重 extra_tickers.txt
@@ -594,39 +548,6 @@ def _try_nasdaq100_official() -> list[str]:
         return []
 
 
-def _try_vtwo_holdings() -> list[str]:
-    """从 Vanguard VTWO（Russell 2000 ETF）持仓 API 获取成分股，500 只/页分页拉全。"""
-    base = ('https://investor.vanguard.com/investment-products/etfs'
-            '/profile/api/VTWO/portfolio-holding/stock')
-    headers = {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json'}
-    try:
-        tickers: list[str] = []
-        seen: set[str] = set()
-        start, total = 1, None
-        while total is None or start <= total:
-            resp = requests.get(base, params={'start': start, 'count': 500},
-                                headers=headers, timeout=20)
-            resp.raise_for_status()
-            data = resp.json()
-            total = int(data.get('size', 0))
-            entities = (data.get('fund') or {}).get('entity') or []
-            if not entities:
-                break
-            for e in entities:
-                t = (e.get('ticker') or '').strip().upper().replace('.', '-')
-                if t and t[0].isalpha() and t not in seen:
-                    seen.add(t)
-                    tickers.append(t)
-            start += len(entities)
-        if len(tickers) < 1000:   # Russell 2000 正常 ~1900+，过少视为数据异常
-            raise ValueError(f'仅解析到 {len(tickers)} 只，疑似接口异常')
-        print(f"  Vanguard VTWO 获取成功：{len(tickers)} 只 Russell 2000 成分股")
-        return tickers
-    except Exception as e:
-        print(f"  Vanguard VTWO 请求失败：{e}")
-        return []
-
-
 def _try_ivv_holdings() -> list[str]:
     """从 iShares IVV ETF 官方持仓 CSV 获取 S&P 500 成分股（每日更新，比 Wikipedia 更准确）。"""
     url = (
@@ -660,39 +581,6 @@ def _try_ivv_holdings() -> list[str]:
         return tickers
     except Exception as e:
         print(f"  iShares IVV 请求失败，回退 Wikipedia：{e}")
-        return []
-
-
-def _try_iwm_holdings() -> list[str]:
-    """从 iShares IWM ETF 官方持仓 CSV 获取 Russell 2000 成分股。"""
-    url = (
-        'https://www.ishares.com/us/products/239710/ishares-russell-2000-etf'
-        '/1467271812596.ajax?fileType=csv&fileName=IWM_holdings&dataType=fund'
-    )
-    headers = {
-        'User-Agent': (
-            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
-            'AppleWebKit/537.36 (KHTML, like Gecko) '
-            'Chrome/120.0.0.0 Safari/537.36'
-        )
-    }
-    try:
-        resp = requests.get(url, headers=headers, timeout=20)
-        resp.raise_for_status()
-        _reject_bot_challenge(resp)
-        df = pd.read_csv(io.StringIO(resp.text), skiprows=9)
-        stocks = df[df['Asset Class'] == 'Equity']
-        tickers = (
-            stocks['Ticker']
-            .dropna()
-            .str.strip()
-            .loc[lambda s: s.str.match(r'^[A-Z]')]
-            .tolist()
-        )
-        print(f"  iShares IWM 获取成功：{len(tickers)} 只 Russell 2000 成分股")
-        return tickers
-    except Exception as e:
-        print(f"  iShares IWM 请求失败：{e}")
         return []
 
 

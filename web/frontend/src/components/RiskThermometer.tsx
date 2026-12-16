@@ -125,7 +125,7 @@ export default function RiskThermometer() {
     <div className="bg-slate-800 rounded-lg border border-slate-700 overflow-hidden">
       {/* 温度总览条 */}
       <div className={`px-4 py-2.5 border-b ${band} flex items-center justify-between flex-wrap gap-2`}>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span className="text-xs font-medium opacity-70">🌡️ 风险温度计</span>
           <span className={`w-2.5 h-2.5 rounded-full ${dot} animate-pulse`} />
           <span className="text-base font-semibold">{levelText}</span>

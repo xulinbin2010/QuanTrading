@@ -1000,8 +1000,8 @@ def main():
                         help=f'最大市值（十亿USD），默认 {config.MAX_CAP_B}B')
     parser.add_argument('--deny-industry', nargs='+', default=config.DENY_INDUSTRIES,
                         help='拒绝行业关键词（模糊匹配）')
-    parser.add_argument('--universe', default='sp500+ndx',
-                        help='股票池：sp500+ndx(默认) / sp500 / nasdaq100')
+    parser.add_argument('--universe', default='sp500+ndx', choices=['sp500+ndx'],
+                        help='美股固定核心池（sp500+ndx：标普500 + 纳指100 + 自选扩展）')
     args = parser.parse_args()
 
     if args.exits_only and args.entries_only:

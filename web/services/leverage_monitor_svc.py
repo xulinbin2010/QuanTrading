@@ -72,8 +72,6 @@ PRODUCTS: tuple[LeveragedProduct, ...] = (
     LeveragedProduct("SOXS", "Direxion Daily Semiconductor Bear", "US", -3.0, "SOXX", "半导体", "Direxion"),
     LeveragedProduct("TECL", "Direxion Daily Technology Bull", "US", 3.0, "XLK", "科技", "Direxion"),
     LeveragedProduct("TECS", "Direxion Daily Technology Bear", "US", -3.0, "XLK", "科技", "Direxion"),
-    LeveragedProduct("TNA", "Direxion Daily Small Cap Bull", "US", 3.0, "IWM", "小盘股", "Direxion"),
-    LeveragedProduct("TZA", "Direxion Daily Small Cap Bear", "US", -3.0, "IWM", "小盘股", "Direxion"),
     LeveragedProduct("FAS", "Direxion Daily Financial Bull", "US", 3.0, "XLF", "金融", "Direxion"),
     LeveragedProduct("FAZ", "Direxion Daily Financial Bear", "US", -3.0, "XLF", "金融", "Direxion"),
     LeveragedProduct("LABU", "Direxion Daily S&P Biotech Bull", "US", 3.0, "XBI", "生物科技", "Direxion"),

@@ -36,10 +36,11 @@ def test_registry_lists_strategies_and_plugins():
     us_strats = list_strategies('us')
     cn_strats = list_strategies('cn')
     assert {s['id'] for s in us_strats} == {'rs_momentum'}
-    assert {s['id'] for s in cn_strats} == {'cn_rs_momentum', 'cn_rotation'}
+    assert {s['id'] for s in cn_strats} == {'cn_rs_momentum', 'cn_rotation', 'cn_n_wave'}
     assert {s['id'] for s in list_strategies('us', include_backtest_only=True)} == {'rs_momentum', 'dynamic_factor'}
     assert any(p['id'] == 'panic_bullet' for p in list_plugins('us'))
-    assert any(p['id'] == 'cn_regime' for p in list_plugins('cn'))
+    cn_reg_plug = next(p for p in list_plugins('cn') if p['id'] == 'cn_regime')
+    assert any(opt['value'] == 'guarded_bear' for opt in cn_reg_plug['options'])
 
 
 def test_panic_bullet_never_trades_vix():
@@ -69,7 +70,7 @@ def test_panic_bullet_rebalance_tranches_and_vix_exit():
     }
     info = {'AAPL': {'sector': 'Technology', 'industry': 'Consumer Electronics', 'market_cap_b': 2000.0}}
     ctx = build_us_context(
-        'sp500',
+        'sp500+ndx',
         str(dates[250].date()),
         str(dates[-1].date()),
         preloaded_data=preloaded,
@@ -126,7 +127,7 @@ def test_panic_bullet_max_hold_120_days_exit():
         '^VIX': _make_ohlcv(dates, vix_c),
     }
     ctx = build_us_context(
-        'sp500',
+        'sp500+ndx',
         str(dates[252].date()),
         str(dates[-1].date()),
         preloaded_data=preloaded,
@@ -291,3 +292,106 @@ def test_us_fund_max_de_default_ratio_and_trading_day_time_stop():
     assert 'AAA' not in plugin.check_exits(dates[15], state, reg, ctx, {}, params, {})
     # 第 20 个交易日：满 20 交易日且收益 0% < 5%，触发时间止损
     assert plugin.check_exits(dates[20], state, reg, ctx, {}, params, {}).get('AAA') == '时间止损'
+
+
+def test_cn_guarded_bear_blocks_crash_brake_but_allows_slow_bear_top10():
+    dates = pd.bdate_range('2025-01-02', periods=120)
+    n = len(dates)
+    # 70..95 温和慢跌（20日跌幅约 -4%，处于 bear 但 brake=False）；96..119 急跌超 -12%（触发 brake=True）
+    bench_c = np.linspace(4000.0, 4050.0, n)
+    bench_c[60:96] = np.linspace(4020.0, 3850.0, 36)
+    bench_c[96:] = np.linspace(3800.0, 3250.0, n - 96)
+    bench_df = _make_ohlcv(dates, bench_c)
+
+    stock_data = {}
+    names = {}
+    for i in range(10):
+        code = f'6002{i:02d}'
+        names[code] = f'测试{i}'
+        if i < 8:
+            c = np.linspace(12.0, 8.5, n)
+            df = _make_ohlcv(dates, c, volume=1_000_000.0)
+        else:
+            gain = 1.60 if i == 9 else 1.20
+            c = np.linspace(10.0, 10.0 * gain, n)
+            df = _make_ohlcv(dates, c, volume=1_000_000.0)
+            df.iloc[65:, df.columns.get_loc('volume')] = 2_200_000.0
+        stock_data[code] = df
+
+    ctx = build_cn_context(
+        'main', str(dates[65].date()), str(dates[-1].date()),
+        preloaded_data=stock_data, preloaded_bench=bench_df, preloaded_names=names,
+        filter_stale_tradable=False,
+    )
+    params = snapshot_cn_default_params('main', {'max_positions': 4, 'position_pct': 0.25})
+    b_guarded = build_engine_bundle(
+        'cn', 'cn_rs_momentum', universe='main', params=params,
+        plugins={'cn_regime': {'bear_mode': 'guarded_bear', 'force_flat_in_bear': False}},
+        names=names,
+    )
+    # 慢跌 bear 期（未熔断）：允许最多 1 槽且只选前 10% 龙头 600209
+    slow_day = dates[85]
+    assert str(ctx.cn_regime_df.loc[slow_day, 'state']) == 'bear'
+    assert not bool(ctx.cn_regime_df.loc[slow_day, 'brake'])
+    dec_slow = b_guarded.regime.evaluate(slow_day, ctx, b_guarded.params)
+    assert dec_slow.allow_new is True
+    assert dec_slow.eff_max_pos == 1
+    assert dec_slow.max_rs_percentile == 0.10
+
+    # 急跌熔断期（brake=True）：guarded_bear 必须立即熔断阻断新开仓
+    crash_day = dates[115]
+    assert bool(ctx.cn_regime_df.loc[crash_day, 'brake'])
+    dec_crash = b_guarded.regime.evaluate(crash_day, ctx, b_guarded.params)
+    assert dec_crash.allow_new is False
+    assert dec_crash.eff_max_pos == 0
+
+
+def test_cn_n_wave_strategy_signal_and_support_violation():
+    from strategies.cn_n_wave import CNNWaveStrategy
+
+    dates = pd.bdate_range('2025-01-02', periods=90)
+    bench_s = pd.Series(np.linspace(3800.0, 3900.0, 90), index=dates)
+
+    # 构造标准首板 + 缩量不破开盘价 + 放量反包突破
+    c = np.linspace(10.0, 11.2, 90)
+    o = c * 0.995
+    h = c * 1.01
+    l = c * 0.99
+    v = np.full(90, 1_000_000.0)
+
+    # 第 75 天：放量真换手首板 (+10%，开盘 11.05 -> 收盘 12.15，成交量 2.5M)
+    c[74] = 11.05
+    o[75] = 11.10
+    l[75] = 11.05
+    c[75] = 12.15
+    h[75] = 12.16
+    v[75] = 2_500_000.0
+
+    # 第 76~78 天：缩量回踩整理，最低收盘 11.55 >= 首板开盘价 11.10，且成交量缩至 1.0M (40% <= 60%)
+    o[76:79] = [12.05, 11.80, 11.65]
+    c[76:79] = [11.85, 11.60, 11.70]
+    h[76:79] = [12.10, 11.90, 11.80]
+    l[76:79] = [11.75, 11.50, 11.55]
+    v[76:79] = [1_400_000.0, 1_100_000.0, 950_000.0]
+
+    # 第 79 天：放量真阳反包突破 (+5.1% 未封涨停，收盘 12.30 >= 12.15，量 1.6M >= 1.15 * 0.95M)
+    o[79] = 11.75
+    l[79] = 11.72
+    c[79] = 12.30
+    h[79] = 12.40
+    v[79] = 1_600_000.0
+
+    df_ok = pd.DataFrame({'open': o, 'high': h, 'low': l, 'close': c, 'volume': v}, index=dates)
+    strat = CNNWaveStrategy(board='main', entry_mode='auto')
+    strat.set_benchmark(bench_s)
+    sig_ok = strat.generate_signals(df_ok)
+    assert bool(sig_ok.iloc[75]['is_gene']) is True
+    assert int(sig_ok.iloc[79]['signal']) == 1
+    assert int(sig_ok.iloc[79]['gene_lag']) == 4
+    assert sig_ok.iloc[79]['n_entry_tag'] == '放量反包'
+
+    # 若第 77 天收盘跌破首板开盘价 11.10（主力成本底线失守），第 79 天绝不能触发信号
+    df_broken = df_ok.copy()
+    df_broken.iloc[77, df_broken.columns.get_loc('close')] = 10.95
+    sig_broken = strat.generate_signals(df_broken)
+    assert int(sig_broken.iloc[79]['signal']) == 0

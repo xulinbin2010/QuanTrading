@@ -114,16 +114,6 @@ DEFAULT_TASKS = [
         'description': '预计算风险温度计（VIX 期限结构 / 市场广度 / 龙头 RS）与美股杠杆压力快照并落盘，让「风险监控」页面打开即秒开（FINRA 月度融资数据默认 7 天缓存）。',
     },
     {
-        'task_id':  'russell2000_data_update',
-        'name':     '美股行情补齐（罗素2000·分批）',
-        'command':  f'{PYTHON} -m core.data_store --universe russell2000 --max-symbols 220 --skip-stale-days 30',
-        'cron_expr': '0 8-17 * * 2-6', # 北京 周二至六 08:00-17:00 每小时 1 次（非正盘共 10 次）
-        'enabled':  False,
-        'category': 'data',
-        'market':   'us',
-        'description': '美股非正盘时段每小时分批补齐罗素 2000（每次最多 220 只活跃股、跳过超 30 天停牌/退市股），10 轮覆盖全池并规避上游限流；补齐后剩余整点自动零网络跳过。',
-    },
-    {
         'task_id':  'cn_data_update',
         'name':     'A股行情补齐（主板/创业板/科创板）',
         'command':  f'{PYTHON} -m core.cn_data_store --board all --check-gaps',
@@ -176,7 +166,7 @@ DEFAULT_TASKS = [
 ]
 
 _DEFAULT_META: dict[str, dict] = {t['task_id']: t for t in DEFAULT_TASKS}
-US_DATA_TASK_IDS: tuple[str, ...] = ('data_update', 'russell2000_data_update', 'data_health_check')
+US_DATA_TASK_IDS: tuple[str, ...] = ('data_update', 'data_health_check')
 CN_DATA_TASK_IDS: tuple[str, ...] = ('cn_data_update',)
 DATA_TASK_IDS: tuple[str, ...] = US_DATA_TASK_IDS + CN_DATA_TASK_IDS
 VALID_MARKETS: tuple[str, ...] = ('us', 'cn')
@@ -242,7 +232,7 @@ DEPRECATED_TASK_IDS = {
     'sp500_scanner', 'market_scan',
     'core_intel_cards', 'ai_ipo_discover', 'social_buzz',
     'astock_update', 'astock_refresh', 'production_signals',
-    'ai_scan_intraday', 'ai_discover',
+    'ai_scan_intraday', 'ai_discover', 'russell2000_data_update',
 }
 
 # 依赖美股交易时段的任务（当前全部预设任务统一按北京时间调度，保留空集合以兼容自定义美东任务扩展）
@@ -479,7 +469,7 @@ class SchedulerService:
     def _invalidate_web_caches_for_task(self, task_id: str) -> None:
         """子进程执行完数据/扫描类任务后，同步失效 Web 主进程内存缓存，避免页面仍读到旧结果。"""
         try:
-            if task_id in ('data_update', 'russell2000_data_update', 'data_health_check'):
+            if task_id in ('data_update', 'data_health_check'):
                 from web.services import factor_svc, lab_svc, risk_svc
                 factor_svc.invalidate_cache()
                 risk_svc.invalidate_cache()

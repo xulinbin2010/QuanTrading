@@ -1,5 +1,6 @@
 """策略回测 API 路由"""
 from fastapi import APIRouter, HTTPException
+from core.universe import normalize_us_universe
 from web.models import BacktestRequest, FactorComboSaveRequest
 from web.services import backtest_svc
 
@@ -9,6 +10,10 @@ router = APIRouter(prefix='/api/backtest', tags=['backtest'])
 @router.post('/run')
 def run(req: BacktestRequest):
     """提交回测任务，立即返回 task_id，后台异步执行"""
+    try:
+        universe = normalize_us_universe(req.universe)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     params = {
         'period':          req.period,
         'top':             req.top_n,
@@ -17,7 +22,7 @@ def run(req: BacktestRequest):
         'exit_mode':       req.exit_mode,
         'start':           req.start,
         'end':             req.end,
-        'universe':        req.universe,
+        'universe':        universe,
         'daily':           req.daily,
         'min_cap_b':       req.min_cap_b,
         'max_cap_b':       req.max_cap_b,

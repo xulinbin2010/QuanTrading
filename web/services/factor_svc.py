@@ -119,6 +119,7 @@ def _cache_valid(universe: str) -> bool:
 
 def invalidate_cache(universe: str = None):
     if universe:
+        universe = _universe.normalize_us_universe(universe)
         target = _cache_file(universe)
         with _scan_lock:
             _scan_cache.pop(universe, None)
@@ -223,7 +224,7 @@ def _load_price_map(universe: str, auto_update: bool = False):
 
 # ── 扫描全股票池因子 ───────────────────────────────────────
 
-def scan_factors(universe: str = 'sp500', top: int = 100, force: bool = False) -> dict:
+def scan_factors(universe: str = _universe.US_CORE_UNIVERSE, top: int = 100, force: bool = False) -> dict:
     """
     返回股票池内各股最新一天的因子数据（技术 + 基本面），按 rs_score 降序。
 
@@ -232,6 +233,7 @@ def scan_factors(universe: str = 'sp500', top: int = 100, force: bool = False) -
     - 缓存过期 → 立即返回旧缓存（含 scanning=True），后台启动刷新
     - 无缓存（首次）→ 立即返回 scanning，客户端轮询
     """
+    universe = _universe.normalize_us_universe(universe)
     valid = _cache_valid(universe)
     with _scan_lock:
         # 失败后轮询不自动重试；用户刷新才重新启动，避免永久 loading。

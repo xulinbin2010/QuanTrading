@@ -208,10 +208,10 @@ export default function RiskMonitor() {
         </div>
       )}
 
-      <div className="border-b border-slate-700 flex gap-5">
+      <div className="border-b border-slate-700 flex gap-5 overflow-x-auto no-scrollbar">
         {TABS.map(item => (
           <button key={item.key} onClick={() => selectTab(item.key)}
-            className={`pb-2 -mb-px text-sm font-medium border-b-2 transition-colors ${
+            className={`pb-2 -mb-px text-sm font-medium border-b-2 whitespace-nowrap shrink-0 transition-colors ${
               tab === item.key
                 ? 'border-blue-500 text-white'
                 : 'border-transparent text-slate-400 hover:text-slate-200'

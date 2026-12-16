@@ -236,7 +236,7 @@ class DataStoreMultiSourceCascadeTests(unittest.TestCase):
                  patch('core.data_store.yf.download', return_value=pd.DataFrame()), \
                  patch('core.data_store.yf.Ticker') as mock_ticker:
                 mock_ticker.return_value.history.return_value = pd.DataFrame()
-                rc = run_cli(['--universe', 'sp500', '--source', 'yahoo'])
+                rc = run_cli(['--universe', 'sp500+ndx', '--source', 'yahoo'])
 
             self.assertEqual(rc, 1)
 

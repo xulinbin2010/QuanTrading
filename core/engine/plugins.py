@@ -11,6 +11,7 @@ import pandas as pd
 
 from core.cn_regime import effective_regime_limits
 from core.universe import is_non_tradable_symbol
+from strategies.cn_n_wave import CNNWaveStrategy
 from strategies.cn_rotation import compute_rotation_scores
 from strategies.cn_rs_momentum import CNRsMomentumStrategy
 from strategies.dynamic_factor import DynamicFactorStrategy
@@ -809,6 +810,32 @@ class CNRegimePlugin(RegimePlugin):
                     brake_flags={'brake': brake},
                     block_reason='大盘弱市避险（触发弱市清仓）',
                 )
+            if bear_mode == 'guarded_bear':
+                if brake:
+                    return RegimeDecision(
+                        state='bear',
+                        score=reg_score,
+                        allow_new=False,
+                        eff_max_pos=0,
+                        eff_trail_activate=trail_act,
+                        eff_trail_pct=trail_pct * 0.65,
+                        force_flat=False,
+                        brake_flags={'brake': brake},
+                        block_reason='当前触发基准20日急跌熔断，受控轻仓已暂停新开仓',
+                    )
+                pct_cap = float(params.get('guarded_bear_rs_pct', 0.10))
+                return RegimeDecision(
+                    state='bear',
+                    score=reg_score,
+                    allow_new=True,
+                    eff_max_pos=1,
+                    eff_trail_activate=trail_act,
+                    eff_trail_pct=trail_pct * 0.65,
+                    force_flat=False,
+                    max_rs_percentile=pct_cap,
+                    brake_flags={'brake': brake},
+                    block_reason=None,
+                )
             if bear_mode == 'light_bear':
                 pct_cap = float(params.get('light_bear_rs_pct', 0.05))
                 return RegimeDecision(
@@ -1057,6 +1084,122 @@ class CNRotationPlugin(StrategyPlugin):
                     'vol_ratio': None,
                 },
             ))
+        return buys
+
+
+class CNNWavePlugin(StrategyPlugin):
+    id = 'cn_n_wave'
+    name = 'A股 首板回踩N字'
+    market = 'cn'
+    description = '放量首板/起爆基因 + 缩量洗盘不破首板开盘价 + 右侧二波点火（板块自适应：主板/科创放量反包 · 创业板回踩转阳）'
+    default_params = {
+        'n_entry_mode': 'auto',
+        'max_positions': 4,
+        'position_pct': 0.25,
+        'max_pullback_days': 10,
+        'shrink_vol_ratio': 0.60,
+        'time_stop_days': 12,
+        'time_stop_min_return': 0.03,
+        'max_entry_slippage': 0.02,
+    }
+    param_schema = [
+        {
+            'key': 'n_entry_mode',
+            'label': '买点触发模式',
+            'type': 'select',
+            'default': 'auto',
+            'options': [
+                {'value': 'auto', 'label': '板块自适应（主板/科创反包 · 创业板回踩）'},
+                {'value': 'breakout', 'label': '放量反包突破（N字确认）'},
+                {'value': 'pullback', 'label': '缩量回踩转阳（低吸潜伏）'},
+                {'value': 'combo', 'label': '双买点融合'},
+            ],
+        },
+        {'key': 'max_positions', 'label': '最大持仓数', 'type': 'int', 'default': 4, 'min': 1, 'max': 15},
+        {'key': 'position_pct', 'label': '单仓占比', 'type': 'float', 'default': 0.25, 'min': 0.05, 'max': 0.5},
+        {'key': 'max_pullback_days', 'label': '最大回踩天数', 'type': 'int', 'default': 10, 'min': 3, 'max': 20},
+        {'key': 'shrink_vol_ratio', 'label': '缩量阈值(占首板量)', 'type': 'float', 'default': 0.60, 'min': 0.30, 'max': 0.90},
+        {'key': 'time_stop_days', 'label': '时间止损(日)', 'type': 'int', 'default': 12, 'min': 5, 'max': 30},
+    ]
+
+    def prepare(self, ctx: MarketContext, params: dict[str, Any]) -> dict[str, Any]:
+        dflt = (ctx.board_cfg or {}).get('defaults', {})
+        board = str(params.get('board') or ctx.universe or 'main')
+        strat = CNNWaveStrategy(
+            board=board,
+            entry_mode=str(params.get('n_entry_mode') or 'auto'),
+            rs_period=int(params.get('rs_period') or dflt.get('rs_period', 63)),
+            min_pullback_days=int(params.get('min_pullback_days', 2)),
+            max_pullback_days=int(params.get('max_pullback_days', 10)),
+            shrink_vol_ratio=float(params.get('shrink_vol_ratio', 0.60)),
+            avoid_limit_up_pct=float(params.get('avoid_limit_up_pct') or dflt.get('avoid_limit_up_pct', 0.095)),
+        )
+        strat.set_benchmark(ctx.bench_close)
+        signals: dict[str, pd.DataFrame] = {}
+        for code, df in ctx.tradable_pool.items():
+            try:
+                signals[code] = strat.generate_signals(df)
+            except Exception:
+                pass
+        return {'signals': signals}
+
+    def select_buys(
+        self,
+        eval_date: pd.Timestamp,
+        state: PortfolioState,
+        regime: RegimeDecision,
+        ctx: MarketContext,
+        prepared: dict[str, Any],
+        params: dict[str, Any],
+        selling_syms: set[str] | None = None,
+    ) -> list[OrderIntent]:
+        del params, selling_syms
+        if not regime.allow_new:
+            return []
+        main_pos = state.main_positions()
+        signals: dict[str, pd.DataFrame] = prepared.get('signals', {})
+
+        top_allowed_codes: set[str] | None = None
+        if regime.max_rs_percentile is not None:
+            pool_rs: list[tuple[str, float]] = []
+            for code, sig_df in signals.items():
+                if eval_date in sig_df.index:
+                    rs_v = _clean_float(sig_df.loc[eval_date, 'rs_score'], float('nan'))
+                    if math.isfinite(rs_v):
+                        pool_rs.append((code, rs_v))
+            if pool_rs:
+                pool_rs.sort(key=lambda x: x[1], reverse=True)
+                keep_n = max(1, int(math.ceil(len(pool_rs) * float(regime.max_rs_percentile))))
+                top_allowed_codes = {c for c, _ in pool_rs[:keep_n]}
+            else:
+                top_allowed_codes = set()
+
+        buys: list[OrderIntent] = []
+        for code, sig_df in signals.items():
+            if code in main_pos or eval_date not in sig_df.index:
+                continue
+            if top_allowed_codes is not None and code not in top_allowed_codes:
+                continue
+            row = sig_df.loc[eval_date]
+            if int(row['signal']) == 1:
+                score = round(_clean_float(row['rank_score']), 4)
+                lag = int(row.get('gene_lag') or 0)
+                tag = str(row.get('n_entry_tag') or 'N字触发')
+                suffix = '(弱市精选)' if top_allowed_codes is not None else ''
+                buys.append(OrderIntent(
+                    symbol=code,
+                    side='BUY',
+                    sleeve='main',
+                    score=score,
+                    reason=f'首板N字·T-{lag}{tag}{suffix}',
+                    meta={
+                        'name': ctx.names.get(code, code),
+                        'close': round(float(row['close']), 2),
+                        'score_label': 'N字评分',
+                        'vol_ratio': round(_clean_float(row.get('vol_ratio')), 2),
+                    },
+                ))
+        buys.sort(key=lambda x: x.score, reverse=True)
         return buys
 
 

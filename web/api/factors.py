@@ -3,26 +3,23 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from web.services import data_sync_svc, factor_svc
-from core.universe import get_tickers
+from core.universe import US_CORE_UNIVERSE, get_tickers, normalize_us_universe
 
 router = APIRouter(prefix='/api/factors', tags=['factors'])
 
 
 class SyncRequest(BaseModel):
-    universe: str = 'sp500+ndx'
+    universe: str = US_CORE_UNIVERSE
     refresh_constituents: bool = False
     force_refresh_recent_days: int = 0
 
 
-@router.get('/universes')
-def universes():
-    return ['sp500+ndx+russell2000', 'sp500+ndx', 'ai', 'sp500', 'nasdaq100', 'russell2000']
-
-
 @router.get('/tickers')
-def tickers(universe: str = Query('sp500')):
+def tickers(universe: str = Query(US_CORE_UNIVERSE)):
     try:
         return get_tickers(universe)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -38,22 +35,26 @@ def factor_registry():
 
 @router.get('/scan')
 def scan(
-    universe: str = Query('sp500'),
+    universe: str = Query(US_CORE_UNIVERSE),
     top: int = Query(100, ge=0, le=3000),
     force: bool = Query(False),
 ):
     """全股票池因子扫描（纯本地 Parquet + 交易日版本缓存）"""
     try:
-        return factor_svc.scan_factors(universe=universe, top=top, force=force)
+        return factor_svc.scan_factors(universe=normalize_us_universe(universe), top=top, force=force)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.get('/freshness')
-def freshness(universe: str = Query('sp500+ndx')):
+def freshness(universe: str = Query(US_CORE_UNIVERSE)):
     """纯本地检查股票池行情新鲜度与美股交易时段"""
     try:
-        return data_sync_svc.get_data_freshness(universe=universe)
+        return data_sync_svc.get_data_freshness(universe=normalize_us_universe(universe))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -63,10 +64,12 @@ def start_sync(req: SyncRequest):
     """启动分批增量补数任务"""
     try:
         return data_sync_svc.start_sync(
-            universe=req.universe,
+            universe=normalize_us_universe(req.universe),
             refresh_constituents=req.refresh_constituents,
             force_refresh_recent_days=req.force_refresh_recent_days,
         )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

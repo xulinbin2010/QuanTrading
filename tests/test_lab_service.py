@@ -134,7 +134,7 @@ class LabServiceTests(unittest.TestCase):
                     name='美股热启动实验',
                     market='us',
                     strategy_id='rs_momentum',
-                    universe='sp500',
+                    universe='sp500+ndx',
                     initial_cash=60000.0,
                     start_date=str(idx[228].date()),
                     plugins={'panic_bullet': {'enabled': False}},
@@ -153,7 +153,7 @@ class LabServiceTests(unittest.TestCase):
                     name='美股纯前向+恐慌子弹',
                     market='us',
                     strategy_id='rs_momentum',
-                    universe='sp500',
+                    universe='sp500+ndx',
                     initial_cash=100000.0,
                     start_date=None,
                     plugins={'panic_bullet': {'enabled': True, 'reserve_pct': 0.10}},
@@ -224,6 +224,16 @@ class LabServiceTests(unittest.TestCase):
                 self.assertEqual(list_resp.status_code, 200)
                 self.assertEqual(list_resp.json()['items'], [])
 
+                for bad_u in ('sp500', 'nasdaq100'):
+                    bad_resp = client.post('/api/lab/portfolios', json={
+                        'name': '非法单池',
+                        'market': 'us',
+                        'strategy_id': 'rs_momentum',
+                        'universe': bad_u,
+                        'initial_cash': 60000.0,
+                    })
+                    self.assertEqual(bad_resp.status_code, 400)
+
     def test_portfolio_playbook_sizing_stop_alert_and_earnings_endpoint(self):
         with tempfile.TemporaryDirectory() as td:
             db_path = str(Path(td) / 'playbook.db')
@@ -264,7 +274,7 @@ class LabServiceTests(unittest.TestCase):
                     name='美股决策测试',
                     market='us',
                     strategy_id='rs_momentum',
-                    universe='sp500',
+                    universe='sp500+ndx',
                     initial_cash=100000.0,
                     start_date=None,
                     params_override={

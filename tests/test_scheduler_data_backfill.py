@@ -388,17 +388,16 @@ class SchedulerServiceReliabilityTests(unittest.TestCase):
             tasks = {r[0]: r for r in db.get_tasks()}
 
             # 已下线任务被自动清理，自定义任务完好保留
-            for dep in ('ib_morning_entries', 'sp500_scanner', 'market_scan'):
+            for dep in ('ib_morning_entries', 'sp500_scanner', 'market_scan', 'russell2000_data_update'):
                 self.assertNotIn(dep, tasks)
             self.assertIn('my_custom', tasks)
 
-            # 8 个核心预设任务齐全且命令/cron 升级正确、enabled 保持
+            # 7 个核心预设任务齐全且命令/cron 升级正确、enabled 保持
             self.assertEqual(
                 set(tasks.keys()) - {'my_custom'},
                 {
                     'data_update',
                     'risk_snapshot',
-                    'russell2000_data_update',
                     'cn_data_update',
                     'cn_paper_trader',
                     'data_health_check',
@@ -414,10 +413,6 @@ class SchedulerServiceReliabilityTests(unittest.TestCase):
 
             self.assertEqual(tasks['risk_snapshot'][3], '10 7 * * 2-6')
             self.assertEqual(bool(tasks['risk_snapshot'][4]), True)
-
-            self.assertIn('--universe russell2000', tasks['russell2000_data_update'][2])
-            self.assertIn('--max-symbols 220', tasks['russell2000_data_update'][2])
-            self.assertEqual(tasks['russell2000_data_update'][3], '0 8-17 * * 2-6')
 
             self.assertIn('--check-gaps', tasks['cn_data_update'][2])
             self.assertEqual(tasks['cn_data_update'][3], '35 15 * * 1-5')

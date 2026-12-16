@@ -33,6 +33,10 @@ class CNBacktestRequest(BaseModel):
     rs_period: Optional[int] = None
     rebalance_days: Optional[int] = None
     rotation_top_n: Optional[int] = None
+    n_entry_mode: Optional[str] = None
+    max_pullback_days: Optional[int] = None
+    shrink_vol_ratio: Optional[float] = None
+    time_stop_days: Optional[int] = None
     regime_enabled: bool = True
     bear_mode: Optional[str] = None
     breadth_override_pct: Optional[float] = None

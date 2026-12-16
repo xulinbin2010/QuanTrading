@@ -203,7 +203,7 @@ export default function Scheduler({ market = 'us' }: { market?: LabMarket }) {
   const prevRunningDataCount = useRef(0)
   const watchedDataTasks = market === 'cn'
     ? ['cn_data_update']
-    : ['data_update', 'russell2000_data_update', 'data_health_check']
+    : ['data_update', 'data_health_check']
   const currentRunningDataCount = watchedDataTasks.filter(id => runningTaskIds.has(id)).length
   useEffect(() => {
     if (prevRunningDataCount.current > 0 && currentRunningDataCount === 0) {

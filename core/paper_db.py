@@ -121,7 +121,7 @@ class PaperDatabase:
             updates['strategy'] = 'rs_momentum'
         if row_dict.get('pool_mode') == 'ai':
             updates['pool_mode'] = 'strict'
-        if (row_dict.get('universe') or '').lower() == 'ai':
+        if (row_dict.get('universe') or '').lower() in ('', 'ai', 'sp500', 'nasdaq100', 'ndx'):
             updates['universe'] = 'sp500+ndx'
         if updates:
             updates['updated_at'] = _now_cst()

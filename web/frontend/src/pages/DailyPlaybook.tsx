@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   getLabEarningsAlerts,
   getLabPortfolioPlaybook,
+  getRiskDashboard,
   getSchedulerDataStatus,
   listLabPortfolios,
   stepLabPortfolio,
@@ -12,6 +13,7 @@ import {
   type LabPlaybookBuy,
   type LabPlaybookHoldingRisk,
 } from '../api/client'
+import type { FearGreedData, FearGreedRating } from '../components/FearGreedGauge'
 import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import SymbolLink from '../components/SymbolLink'
 import { invalidateLabDomain, queryKeys } from '../api/queryKeys'
@@ -28,10 +30,259 @@ function getPlaybookRules(market: LabMarket): string[] {
   }
   return [
     '「今日决策」基于本地最新已收盘美股行情（T 日收盘判定 → T+1 开盘执行），1:1 沿用当前模拟盘净值、可用现金与 ATR 风险预算/单仓上限计算建议股数。',
+    '顶部「宏观风控与恐贪摘要」直接读取本地风险快照缓存（秒开不联网），聚合综合风险灯号、三维度评分与 CNN Fear & Greed 指数，点击可跳转完整风险监控页。',
     '「最高可追价」按昨收 × (1 + 滑点上限) 计算；次日开盘跳空超过此价应严格放弃追高。',
     '美股财报预警采用异步叠加（基于 12 小时本地缓存），临近财报窗口的候选标的会直接标红提示回避，不影响模拟盘纯离线回测规则。',
     '本页仅提供盘前决策依据与量化纪律辅助，不连接任何券商下单接口；点击任意代码可弹出 K 线与分析师/公告辅助人工判定。',
   ]
+}
+
+type RiskLevel = 'low' | 'mid' | 'high' | 'unknown'
+
+interface RiskPillarBrief {
+  label: string
+  available: boolean
+  score: number | null
+  level: RiskLevel
+  detail: string
+}
+
+interface RiskDashboardBrief {
+  overall: { level: RiskLevel; label: string; method?: string }
+  pillars: Record<'market' | 'portfolio' | 'leverage', RiskPillarBrief>
+  reasons: string[]
+  data_quality?: {
+    thermometer_updated_at?: string
+    leverage_generated_at?: string
+    leverage_is_stale?: boolean
+  }
+  fear_greed?: FearGreedData
+}
+
+function riskLevelStyle(level?: RiskLevel) {
+  if (level === 'high') {
+    return {
+      band: 'border-red-700/70 bg-red-950/30',
+      badge: 'bg-red-900/50 text-red-300 border-red-700/80',
+      text: 'text-red-300',
+      dot: 'bg-red-500',
+      label: '高风险',
+    }
+  }
+  if (level === 'mid') {
+    return {
+      band: 'border-amber-700/70 bg-amber-950/20',
+      badge: 'bg-amber-900/40 text-amber-300 border-amber-700/80',
+      text: 'text-amber-300',
+      dot: 'bg-amber-500',
+      label: '警惕',
+    }
+  }
+  if (level === 'low') {
+    return {
+      band: 'border-emerald-700/60 bg-emerald-950/20',
+      badge: 'bg-emerald-900/40 text-emerald-300 border-emerald-700/70',
+      text: 'text-emerald-300',
+      dot: 'bg-emerald-500',
+      label: '低风险',
+    }
+  }
+  return {
+    band: 'border-slate-700 bg-slate-800/80',
+    badge: 'bg-slate-700/70 text-slate-300 border-slate-600',
+    text: 'text-slate-400',
+    dot: 'bg-slate-500',
+    label: '数据不足',
+  }
+}
+
+function fearGreedStyle(score?: number, rating?: FearGreedRating) {
+  const key = rating ?? (
+    score == null ? 'neutral'
+      : score < 25 ? 'extreme fear'
+      : score < 45 ? 'fear'
+      : score <= 55 ? 'neutral'
+      : score <= 75 ? 'greed'
+      : 'extreme greed'
+  )
+  if (key === 'extreme fear') {
+    return {
+      label: '极度恐惧',
+      text: 'text-red-400',
+      badge: 'bg-red-900/40 text-red-300 border-red-700/70',
+    }
+  }
+  if (key === 'fear') {
+    return {
+      label: '恐惧',
+      text: 'text-orange-400',
+      badge: 'bg-orange-900/40 text-orange-300 border-orange-700/70',
+    }
+  }
+  if (key === 'neutral') {
+    return {
+      label: '中性',
+      text: 'text-amber-400',
+      badge: 'bg-amber-900/40 text-amber-300 border-amber-700/70',
+    }
+  }
+  if (key === 'greed') {
+    return {
+      label: '贪婪',
+      text: 'text-green-400',
+      badge: 'bg-green-900/40 text-green-300 border-green-700/70',
+    }
+  }
+  return {
+    label: '极度贪婪',
+    text: 'text-emerald-400',
+    badge: 'bg-emerald-900/40 text-emerald-300 border-emerald-700/70',
+  }
+}
+
+function USMacroRiskStrip({
+  data,
+  isLoading,
+  isError,
+}: {
+  data?: RiskDashboardBrief
+  isLoading: boolean
+  isError: boolean
+}) {
+  if (isLoading && !data) {
+    return (
+      <div className="h-16 rounded-xl bg-slate-800/70 border border-slate-700/80 animate-pulse" />
+    )
+  }
+
+  if (isError || !data) {
+    return (
+      <div className="rounded-xl border border-slate-700 bg-slate-800/80 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+        <span>🛡️ 美股宏观风控与 Fear &amp; Greed 缓存暂未就绪，可前往任务调度预热风险快照。</span>
+        <div className="flex items-center gap-3">
+          <Link to="/us/scheduler" className="text-amber-300 hover:underline">前往预热 →</Link>
+          <Link to="/us/risk" className="text-blue-400 hover:underline">风险监控 →</Link>
+        </div>
+      </div>
+    )
+  }
+
+  const overallStyle = riskLevelStyle(data.overall?.level)
+  const fg = data.fear_greed
+  const fgAvailable = Boolean(fg?.available && typeof fg.score === 'number')
+  const fgScore = fgAvailable ? Math.max(0, Math.min(100, Number(fg!.score))) : null
+  const fgStyle = fearGreedStyle(fgScore ?? undefined, fg?.rating)
+  const fgDelta =
+    fgScore != null && fg?.previous_close != null
+      ? Number((fgScore - fg.previous_close).toFixed(1))
+      : null
+
+  const pillarOrder: Array<keyof RiskDashboardBrief['pillars']> = ['market', 'portfolio', 'leverage']
+  const overallTipBody = [
+    data.overall?.method || '任一维度高风险，或至少两维度同时警惕，即升级为高风险。',
+    ...(data.reasons?.length ? ['', ...data.reasons.map(r => `· ${r}`)] : []),
+  ].join('\n')
+
+  const fgTipBody = fgAvailable
+    ? [
+        `CNN Fear & Greed Index：${fgScore!.toFixed(1)}（${fg?.label || fgStyle.label}）`,
+        fg?.previous_close != null ? `前收：${fg.previous_close.toFixed(1)}` : null,
+        fg?.previous_1_week != null ? `1 周前：${fg.previous_1_week.toFixed(1)}` : null,
+        fg?.previous_1_month != null ? `1 月前：${fg.previous_1_month.toFixed(1)}` : null,
+        fg?.updated_at ? `缓存时间：${fg.updated_at}` : null,
+      ].filter(Boolean).join('\n')
+    : (fg?.error || 'Fear & Greed 缓存暂不可用，请前往任务调度运行风险快照预热。')
+
+  return (
+    <div className="rounded-xl border border-slate-700 bg-slate-800 px-4 py-3 flex flex-wrap items-center justify-between gap-4">
+      {/* 左：综合风险灯号 + 三维度胶囊 */}
+      <div className="flex flex-wrap items-center gap-3 min-w-0">
+        <HoverTip title="美股综合风险灯号" body={overallTipBody}>
+          <div className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border cursor-help ${overallStyle.band}`}>
+            <span className="text-xs text-slate-400">🛡️ 综合风控</span>
+            <span className={`w-2 h-2 rounded-full shrink-0 ${overallStyle.dot}`} />
+            <span className={`text-sm font-semibold ${overallStyle.text}`}>
+              {data.overall?.label || overallStyle.label}
+            </span>
+            <TipHintIcon />
+          </div>
+        </HoverTip>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {pillarOrder.map(key => {
+            const p = data.pillars?.[key]
+            if (!p) return null
+            const st = riskLevelStyle(p.level)
+            return (
+              <HoverTip key={key} title={`${p.label}（${st.label}）`} body={p.detail || '暂无详细说明'}>
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-700 bg-slate-900/50 text-xs cursor-help">
+                  <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
+                  <span className="text-slate-400">{p.label}</span>
+                  <span className={`font-mono font-semibold ${st.text}`}>
+                    {p.score == null ? '—' : p.score.toFixed(0)}
+                  </span>
+                </span>
+              </HoverTip>
+            )
+          })}
+        </div>
+      </div>
+
+      {/* 右：Fear & Greed 紧凑读数与刻度条 + 跳转入口 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 w-full lg:w-auto lg:ml-auto pt-2 lg:pt-0 border-t border-slate-700/60 lg:border-t-0">
+        <HoverTip title="CNN Fear & Greed Index" body={fgTipBody}>
+          <div className="flex items-center gap-3 cursor-help">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <span className="text-slate-400 font-medium">Fear &amp; Greed</span>
+                <TipHintIcon />
+                {fgAvailable ? (
+                  <>
+                    <span className={`font-mono text-sm font-bold ${fgStyle.text}`}>
+                      {fgScore!.toFixed(1)}
+                    </span>
+                    <span className={`px-1.5 py-0.5 rounded border text-[11px] font-medium ${fgStyle.badge}`}>
+                      {fg?.label || fgStyle.label}
+                    </span>
+                    {fgDelta !== null && fgDelta !== 0 && (
+                      <span className={`font-mono text-[11px] ${fgDelta > 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                        {fgDelta > 0 ? `+${fgDelta.toFixed(1)}` : fgDelta.toFixed(1)}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-slate-500">暂无缓存</span>
+                )}
+              </div>
+
+              {/* 5 段迷你恐贪刻度条（0-25-45-55-75-100） */}
+              {fgAvailable && fgScore != null && (
+                <div className="relative w-40 sm:w-44 h-1.5 rounded-full overflow-visible flex bg-slate-700/80">
+                  <div className="h-full rounded-l-full" style={{ width: '25%', backgroundColor: '#ef4444' }} />
+                  <div className="h-full" style={{ width: '20%', backgroundColor: '#f97316' }} />
+                  <div className="h-full" style={{ width: '10%', backgroundColor: '#eab308' }} />
+                  <div className="h-full" style={{ width: '20%', backgroundColor: '#22c55e' }} />
+                  <div className="h-full rounded-r-full" style={{ width: '25%', backgroundColor: '#10b981' }} />
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3 h-3 rounded-full bg-slate-900 border-2 border-slate-100 shadow"
+                    style={{ left: `${fgScore}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        </HoverTip>
+
+        <Link
+          to="/us/risk"
+          className="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-600 text-slate-300 hover:text-white hover:border-blue-500 hover:bg-slate-700/70 transition-colors shrink-0"
+        >
+          风控详情 →
+        </Link>
+      </div>
+    </div>
+  )
 }
 
 function regimeStyle(state?: string) {
@@ -360,6 +611,16 @@ export default function DailyPlaybook({ market = 'us' }: { market?: LabMarket })
     refetchOnWindowFocus: false,
   })
 
+  // 5. 美股宏观风险 & Fear & Greed 摘要（读取本地预热缓存，秒开且与风险监控页共享 Query 缓存）
+  const riskQ = useQuery<RiskDashboardBrief>({
+    queryKey: queryKeys.risk.dashboard,
+    queryFn: () => getRiskDashboard(false),
+    enabled: market === 'us',
+    staleTime: 10 * 60_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  })
+
   const stepMut = useMutation({
     mutationFn: (id: number) => stepLabPortfolio(id),
     onSuccess: (res, id) => {
@@ -617,6 +878,15 @@ export default function DailyPlaybook({ market = 'us' }: { market?: LabMarket })
             </div>
           </div>
 
+          {/* ①.5 美股宏观风控 & Fear & Greed 紧凑摘要条（纯本地缓存秒开） */}
+          {market === 'us' && (
+            <USMacroRiskStrip
+              data={riskQ.data}
+              isLoading={riskQ.isLoading}
+              isError={riskQ.isError}
+            />
+          )}
+
           {/* ② 计划卖出指令区（最高优先级） */}
           <section className="bg-slate-800 border border-slate-700 rounded-xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -745,7 +1015,82 @@ export default function DailyPlaybook({ market = 'us' }: { market?: LabMarket })
             {pb.holdings_risk.length === 0 ? (
               <div className="py-5 text-center text-xs text-slate-500">当前空仓，无持仓风控敞口</div>
             ) : (
-              <div className="overflow-x-auto">
+              <>
+                {/* 移动端免横滑卡片列表 */}
+                <div className="md:hidden space-y-2.5">
+                  {pb.holdings_risk.map(h => {
+                    const badge = stopAlertBadge(h)
+                    const eInfo = market === 'us' ? earningsMap[h.symbol] : undefined
+                    return (
+                      <div
+                        key={`m-${h.sleeve}-${h.symbol}`}
+                        className={`rounded-lg border p-3 space-y-2 ${
+                          h.alert_level === 'triggered'
+                            ? 'border-red-700/80 bg-red-950/20'
+                            : h.alert_level === 'danger'
+                              ? 'border-amber-700/80 bg-amber-950/20'
+                              : 'border-slate-700/80 bg-slate-900/40'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <SymbolLink symbol={h.symbol} className="text-sm font-mono font-bold" />
+                              {h.name && h.name !== h.symbol && (
+                                <span className="text-xs text-slate-300 truncate max-w-[120px]">{h.name}</span>
+                              )}
+                              {h.sleeve === 'bullet' && (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] bg-purple-900/40 text-purple-300 border border-purple-800/70">
+                                  恐慌子弹
+                                </span>
+                              )}
+                              {eInfo?.holding_badge && (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-900/40 text-amber-300 border border-amber-700/70">
+                                  {eInfo.holding_badge}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-400 mt-0.5">
+                              {h.shares.toLocaleString()} 股 · 仓位 {fmtRawPct(h.weight)} · 建仓 {h.entry_date}
+                            </div>
+                          </div>
+                          <span className={`shrink-0 px-2 py-0.5 rounded border font-mono text-[11px] font-medium ${badge.cls}`}>
+                            {badge.text}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-700/60 text-xs font-mono">
+                          <div>
+                            <div className="text-[10px] text-slate-400 font-sans">现价 / 成本</div>
+                            <div className="text-white font-semibold">{h.current_price.toFixed(2)}</div>
+                            <div className="text-[11px] text-slate-400">{h.avg_cost.toFixed(2)}</div>
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-slate-400 font-sans">浮盈</div>
+                            <div className={h.unrealized_pnl >= 0 ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'}>
+                              {fmtPct(h.return)}
+                            </div>
+                            <div className={`text-[11px] ${h.unrealized_pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                              {fmtSignedMoney(h.unrealized_pnl, market)}
+                            </div>
+                          </div>
+                          <div className="text-right">
+                            <div className="text-[10px] text-slate-400 font-sans">止损 / EMA21</div>
+                            <div className="text-amber-300 font-semibold">
+                              {h.stop_price != null ? h.stop_price.toFixed(2) : '—'}
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              {h.ema21_dist_pct != null ? `EMA ${fmtPct(h.ema21_dist_pct, 1)}` : '—'}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+
+                {/* 桌面端完整表格 */}
+                <div className="hidden md:block overflow-x-auto">
                 <table className="w-full text-xs text-left border-collapse">
                   <thead>
                     <tr className="border-b border-slate-700 text-slate-400">
@@ -830,6 +1175,7 @@ export default function DailyPlaybook({ market = 'us' }: { market?: LabMarket })
                   </tbody>
                 </table>
               </div>
+              </>
             )}
           </section>
         </>

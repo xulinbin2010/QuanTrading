@@ -8,14 +8,11 @@ RS 动量选股扫描器（独立运行，无需 IB Gateway）
   - 内部人买入：近 N 天有高管/董事主动买入的股票（按金额排序）
 
 用法：
-  uv run python sp500_scanner.py                             # 扫描 S&P 500，显示前15名
+  uv run python sp500_scanner.py                             # 扫描美股核心池（SP500+NDX+自选），显示前15名
   uv run python sp500_scanner.py --top 20                    # 显示前20名买入信号
   uv run python sp500_scanner.py --held NVDA AMD             # 监控指定持仓的卖出报警
-  uv run python sp500_scanner.py --universe nasdaq100        # 扫描纳斯达克100
-  uv run python sp500_scanner.py --universe russell2000      # 扫描罗素2000
   uv run python sp500_scanner.py --extra TSLA AAPL           # 追加自选股
   uv run python sp500_scanner.py --insider-days 60           # 查看近60天内部人买入
-  uv run python sp500_scanner.py --universe nasdaq100 --top 10 --held NVDA
 """
 import argparse
 import warnings
@@ -39,7 +36,7 @@ def run_scanner(
     avg_costs: dict[str, float] = None,   # {symbol: avg_cost}，用于移动止损检查
     top_n: int = 15,
     period: str = '1y',
-    universe: str = 'sp500',
+    universe: str = 'sp500+ndx',
     extra: list[str] = None,
     use_insider: bool = True,
     insider_only: bool = False,

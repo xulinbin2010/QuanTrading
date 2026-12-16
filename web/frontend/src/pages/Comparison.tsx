@@ -17,7 +17,7 @@ const BUILTIN_PRESETS = [
   { label: '科技龙头', symbols: 'NVDA,AAPL,MSFT,SPY' },
   { label: '半导体对比', symbols: 'NVDA,AVGO,AMD,TSM,SPY' },
   { label: '云与互联网', symbols: 'MSFT,AMZN,GOOGL,META,SPY' },
-  { label: '三大宽基指数', symbols: 'SPY,QQQ,IWM' },
+  { label: '两大宽基指数', symbols: 'SPY,QQQ' },
   { label: '高弹性成长', symbols: 'NVDA,TSLA,MU,SPY' },
 ]
 

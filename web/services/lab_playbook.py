@@ -6,6 +6,7 @@ from typing import Any
 import pandas as pd
 
 from core.cn_market import get_board_config
+from core.universe import US_CORE_UNIVERSE_LABEL
 from core.engine import DailyPortfolioEngine, MarketContext, PortfolioState
 from strategies.registry import get_strategy
 
@@ -339,7 +340,7 @@ def build_portfolio_playbook(
             'is_primary': p['is_primary'],
             'universe': p['universe'],
             'universe_label': (
-                get_board_config(p['universe'])['name'] if p['market'] == 'cn' else p['universe']
+                get_board_config(p['universe'])['name'] if p['market'] == 'cn' else US_CORE_UNIVERSE_LABEL
             ),
             'bench_name': 'SPY' if p['market'] == 'us' else get_board_config(p['universe'])['benchmark_name'],
             'last_run_date': p['last_run_date'],

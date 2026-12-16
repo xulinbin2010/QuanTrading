@@ -80,7 +80,7 @@ class PaperPortfolioTests(unittest.TestCase):
                     name='美股测试',
                     market='us',
                     strategy_id='rs_momentum',
-                    universe='sp500',
+                    universe='sp500+ndx',
                     initial_cash=60000.0,
                     start_date=start_str,
                     is_primary=True,

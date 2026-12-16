@@ -303,8 +303,94 @@ export default function StrategyLab({ market: activeMarket = 'us' }: { market?: 
             当前筛选条件下暂无{marketLabel}模拟组合，点击右上角「+ 新建{marketLabel}组合」开始实验
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left border-collapse">
+          <>
+            {/* 移动端免横滑组合概览卡片 */}
+            <div className="md:hidden space-y-2.5">
+              {filteredCards.map(card => {
+                const isSelected = card.id === selectedId
+                const st = statusMeta(card.status)
+                const badges = pluginBadges(card)
+                const fwdRet = card.metrics.forward_return
+                const displayRet = fwdRet ?? card.metrics.total_return
+                return (
+                  <div
+                    key={`mc-${card.id}`}
+                    onClick={() => setSelectedId(card.id)}
+                    className={`rounded-xl border p-3 space-y-2.5 cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'border-blue-500 bg-blue-900/15'
+                        : 'border-slate-700/80 bg-slate-900/40'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={compareIds.includes(card.id)}
+                          onClick={e => e.stopPropagation()}
+                          onChange={() => toggleCompare(card.id)}
+                          className="mt-1 rounded border-slate-600 accent-blue-500 shrink-0"
+                          aria-label={`对比 ${card.name}`}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {card.is_primary && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-900/40 text-amber-300 border border-amber-800/70">
+                                ★ 主
+                              </span>
+                            )}
+                            <span className="text-sm font-semibold text-white truncate">{card.name}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">
+                            {card.strategy_name} · {card.universe_label}
+                          </div>
+                        </div>
+                      </div>
+                      <span className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] border ${st.cls}`}>
+                        {st.label}
+                      </span>
+                    </div>
+
+                    {badges.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        {badges.map(b => (
+                          <span key={b.label} className={`px-1.5 py-0.5 rounded text-[10px] border ${b.cls}`}>
+                            {b.label}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-700/60 text-xs font-mono">
+                      <div>
+                        <div className="text-[10px] text-slate-400 font-sans">总净值</div>
+                        <div className="text-white font-semibold">
+                          {fmtMoney(card.metrics.net_liquidation, card.market)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-400 font-sans">实盘收益</div>
+                        <div className={`font-semibold ${displayRet >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                          {fmtPct(displayRet)}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[10px] text-slate-400 font-sans">回撤 / 持仓</div>
+                        <div className="text-slate-200">
+                          <span className="text-red-400">{fmtPct(card.metrics.max_drawdown)}</span>
+                          <span className="text-slate-500 mx-1">·</span>
+                          <span>{card.main_positions_count}只</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+
+            {/* 桌面端完整对照表 */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full min-w-[780px] text-xs text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-700 text-slate-400">
                   <th className="py-2 px-2 w-8">对比</th>
@@ -421,7 +507,8 @@ export default function StrategyLab({ market: activeMarket = 'us' }: { market?: 
                 })}
               </tbody>
             </table>
-          </div>
+            </div>
+          </>
         )}
 
         {/* 同市场多组合对比图 */}
@@ -793,11 +880,13 @@ export default function StrategyLab({ market: activeMarket = 'us' }: { market?: 
                     <div className="text-xs text-slate-300 py-2">
                       当前大盘风控策略：
                       <span className="font-semibold text-white ml-1">
-                        {p.plugins?.cn_regime?.bear_mode === 'light_bear'
-                          ? '弱市轻仓（BEAR 期留 1 个槽位，限 Top 5% RS）'
-                          : p.plugins?.cn_regime?.bear_mode === 'off'
-                            ? '关闭大盘风控'
-                            : '严格避险（BEAR 期 0 仓防守）'}
+                        {p.plugins?.cn_regime?.bear_mode === 'guarded_bear'
+                          ? '受控轻仓（非熔断 BEAR 期留 1 槽限 Top 10% RS，20日急跌熔断强制 0 新仓）'
+                          : p.plugins?.cn_regime?.bear_mode === 'light_bear'
+                            ? '弱市轻仓（BEAR 期留 1 个槽位，限 Top 5% RS）'
+                            : p.plugins?.cn_regime?.bear_mode === 'off'
+                              ? '关闭大盘风控'
+                              : '严格避险（BEAR 期 0 仓防守）'}
                       </span>
                       。A 股恐慌子弹暂未启用（引擎子账户接口已预留）。
                     </div>
@@ -836,7 +925,71 @@ export default function StrategyLab({ market: activeMarket = 'us' }: { market?: 
                   {d.positions.length === 0 ? (
                     <div className="py-8 text-center text-xs text-slate-500">当前空仓观望</div>
                   ) : (
-                    <div className="overflow-x-auto">
+                    <>
+                      {/* 移动端免横滑持仓卡片 */}
+                      <div className="md:hidden space-y-2.5">
+                        {d.positions.map(pos => (
+                          <div
+                            key={`m-${pos.sleeve}-${pos.symbol}`}
+                            className="rounded-lg border border-slate-700/80 bg-slate-900/40 p-3 space-y-2"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <SymbolLink symbol={pos.symbol} className="text-sm font-mono font-bold" />
+                                  {pos.name && pos.name !== pos.symbol && (
+                                    <span className="text-xs text-slate-300 truncate max-w-[110px]">{pos.name}</span>
+                                  )}
+                                  {pos.pending_exit_reason && (
+                                    <span className="px-1.5 py-0.5 rounded text-[10px] bg-red-900/40 text-red-300 border border-red-800/70">
+                                      待卖出
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-slate-400 mt-0.5">
+                                  {pos.shares.toLocaleString()} 股 · 仓位 {fmtRawPct(pos.weight, 1)} · 建仓 {pos.entry_date}
+                                </div>
+                              </div>
+                              <span
+                                className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] border ${
+                                  pos.sleeve === 'bullet'
+                                    ? 'bg-purple-900/40 text-purple-300 border-purple-800/70'
+                                    : 'bg-slate-700/60 text-slate-300 border-slate-600'
+                                }`}
+                              >
+                                {pos.sleeve === 'bullet' ? '恐慌子弹' : '主策略'}
+                              </span>
+                            </div>
+
+                            <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-700/60 text-xs font-mono">
+                              <div>
+                                <div className="text-[10px] text-slate-400 font-sans">现价 / 成本</div>
+                                <div className="text-white font-semibold">{pos.current_price.toFixed(2)}</div>
+                                <div className="text-[11px] text-slate-400">{pos.avg_cost.toFixed(2)}</div>
+                              </div>
+                              <div>
+                                <div className="text-[10px] text-slate-400 font-sans">浮盈</div>
+                                <div className={pos.unrealized_pnl >= 0 ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'}>
+                                  {fmtPct(pos.return)}
+                                </div>
+                                <div className={`text-[11px] ${pos.unrealized_pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                  {fmtSignedMoney(pos.unrealized_pnl, market)}
+                                </div>
+                              </div>
+                              <div className="text-right">
+                                <div className="text-[10px] text-slate-400 font-sans">止损参考</div>
+                                <div className="text-amber-300 font-semibold">
+                                  {pos.stop_price != null ? pos.stop_price.toFixed(2) : '—'}
+                                </div>
+                                <div className="text-[10px] text-slate-400 truncate">{pos.stop_label}</div>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* 桌面端完整表格 */}
+                      <div className="hidden md:block overflow-x-auto">
                       <table className="w-full text-xs text-left border-collapse">
                         <thead>
                           <tr className="border-b border-slate-700 text-slate-400">
@@ -906,6 +1059,7 @@ export default function StrategyLab({ market: activeMarket = 'us' }: { market?: 
                         </tbody>
                       </table>
                     </div>
+                    </>
                   )}
                 </div>
 
@@ -1071,7 +1225,56 @@ export default function StrategyLab({ market: activeMarket = 'us' }: { market?: 
                 {!tradesQ.data || tradesQ.data.length === 0 ? (
                   <div className="py-6 text-center text-xs text-slate-500">暂无符合筛选条件的成交记录</div>
                 ) : (
-                  <div className="overflow-x-auto max-h-96 overflow-y-auto">
+                  <>
+                    {/* 移动端免横滑成交卡片 */}
+                    <div className="md:hidden space-y-2 max-h-96 overflow-y-auto pr-0.5">
+                      {tradesQ.data.map(t => (
+                        <div
+                          key={`mt-${t.id}`}
+                          className="rounded-lg border border-slate-700/70 bg-slate-900/40 p-2.5 space-y-1.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                  t.action === 'BUY'
+                                    ? 'bg-emerald-900/40 text-emerald-300'
+                                    : 'bg-red-900/40 text-red-300'
+                                }`}
+                              >
+                                {t.action}
+                              </span>
+                              <SymbolLink symbol={t.symbol} className="font-mono font-semibold" />
+                              {t.name && t.name !== t.symbol && (
+                                <span className="text-slate-400 truncate max-w-[100px]">{t.name}</span>
+                              )}
+                              {t.is_warmup ? (
+                                <span className="px-1 py-0.5 rounded text-[10px] bg-slate-700 text-slate-400">
+                                  预热
+                                </span>
+                              ) : null}
+                            </div>
+                            <span className="font-mono text-[11px] text-slate-400 shrink-0">{t.trade_date}</span>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                            <span className="text-slate-300">
+                              {t.shares.toLocaleString()} 股 @ {t.price.toFixed(2)}
+                            </span>
+                            <span
+                              className={
+                                t.pnl == null ? 'text-slate-500' : t.pnl >= 0 ? 'text-emerald-400 font-medium' : 'text-red-400 font-medium'
+                              }
+                            >
+                              {t.pnl == null ? '开仓' : `${fmtSignedMoney(t.pnl, market)} (${fmtPct(t.ret)})`}
+                            </span>
+                          </div>
+                          {t.reason && <div className="text-[11px] text-slate-400 truncate">{t.reason}</div>}
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* 桌面端完整成交表 */}
+                    <div className="hidden md:block overflow-x-auto max-h-96 overflow-y-auto">
                     <table className="w-full text-xs text-left border-collapse">
                       <thead className="sticky top-0 bg-slate-800 border-b border-slate-700 text-slate-400">
                         <tr>
@@ -1147,6 +1350,7 @@ export default function StrategyLab({ market: activeMarket = 'us' }: { market?: 
                       </tbody>
                     </table>
                   </div>
+                  </>
                 )}
               </div>
             </>

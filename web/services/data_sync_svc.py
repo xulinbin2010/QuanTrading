@@ -80,6 +80,7 @@ def get_sync_status() -> dict:
 
 def get_data_freshness(universe: str = 'sp500+ndx') -> dict:
     """纯本地检查目标股票池的行情新鲜度，附带当前补数任务状态。"""
+    universe = _universe.normalize_us_universe(universe)
     tickers = _universe.get_tickers(universe, local_only=True)
     freshness = _data_store.DataStore().inspect_freshness(tickers)
     target_date = freshness.get('target_date')
@@ -113,6 +114,7 @@ def start_sync(
     force_refresh_recent_days: int = 0,
 ) -> dict:
     """在后台启动分批增量补数任务。若已有任务运行中则直接返回当前状态。"""
+    universe = _universe.normalize_us_universe(universe)
     with _sync_lock:
         if _sync_state['running']:
             return dict(_sync_state)

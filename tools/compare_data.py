@@ -9,7 +9,7 @@ yfinance vs IBKR 数据比对工具
 
 用法：
   uv run python -m tools.compare_data --symbols AAPL NVDA --start 2024-01-01
-  uv run python -m tools.compare_data --universe sp500 --sample 30 --start 2024-06-01
+  uv run python -m tools.compare_data --sample 30 --start 2024-06-01
   uv run python -m tools.compare_data --symbols MSFT --start 2024-01-01 --host 127.0.0.1 --port 4002
 
 注意：
@@ -268,11 +268,12 @@ def main():
         epilog="""
 示例：
   uv run python -m tools.compare_data --symbols AAPL NVDA --start 2024-01-01
-  uv run python -m tools.compare_data --universe sp500 --sample 30 --start 2024-06-01
+  uv run python -m tools.compare_data --sample 30 --start 2024-06-01
         """,
     )
     parser.add_argument('--symbols',   nargs='+', help='股票代码列表（与 --universe 二选一）')
-    parser.add_argument('--universe',  default='sp500', help='股票池（sp500/nasdaq100）')
+    parser.add_argument('--universe',  default='sp500+ndx', choices=['sp500+ndx'],
+                        help='美股固定核心池（sp500+ndx）')
     parser.add_argument('--sample',    type=int, default=0, help='从股票池中随机抽取 N 只比对（0=全量）')
     parser.add_argument('--start',     required=True, help='起始日期 YYYY-MM-DD')
     parser.add_argument('--end',       default=date.today().strftime('%Y-%m-%d'), help='结束日期')

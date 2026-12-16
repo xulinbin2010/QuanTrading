@@ -17,6 +17,7 @@ from core.cn_market import get_board_config
 from core.engine.market_rules import CNMarketRules, USMarketRules
 from core.engine.plugins import (
     CNLayeredExitPlugin,
+    CNNWavePlugin,
     CNRegimePlugin,
     CNRotationPlugin,
     CNRsMomentumPlugin,
@@ -44,6 +45,7 @@ def _init_builtin_strategies() -> None:
     register_strategy(DynamicFactorPlugin())
     register_strategy(CNRsMomentumPlugin())
     register_strategy(CNRotationPlugin())
+    register_strategy(CNNWavePlugin())
 
 
 def get_strategy(strategy_id: str) -> StrategyPlugin:
@@ -111,9 +113,10 @@ def list_plugins(market: str | None = None) -> list[dict[str, Any]]:
             'market': 'cn',
             'category': 'regime',
             'name': 'A股大盘温度风控模式',
-            'description': '严格避险（weak=0仓）/ 弱市轻仓（weak 最多 1 槽且仅选 RS 前 5% 龙头）/ 关闭风控。',
+            'description': '严格避险（weak=0仓）/ 受控轻仓（非熔断 weak 最多 1 槽且限 RS 前 10%，急跌熔断 0 仓）/ 弱市轻仓（weak 最多 1 槽且限 RS 前 5%）/ 关闭风控。',
             'options': [
                 {'value': 'strict_zero', 'label': '严格避险（弱市空仓）'},
+                {'value': 'guarded_bear', 'label': '受控轻仓（1槽 Top10% · 熔断0仓）'},
                 {'value': 'light_bear', 'label': '弱市轻仓（最多1槽 · RS前5%）'},
                 {'value': 'off', 'label': '关闭大盘风控'},
             ],
@@ -157,7 +160,13 @@ def default_params_for_strategy(market: str, strategy_id: str, universe: str | N
     if market == 'us':
         return snapshot_us_default_params(overrides)
     if market == 'cn':
-        return snapshot_cn_default_params(universe or 'main', overrides)
+        strat = get_strategy(strategy_id)
+        merged_overrides: dict[str, Any] = dict(strat.default_params or {})
+        if overrides:
+            for k, v in overrides.items():
+                if v is not None:
+                    merged_overrides[k] = v
+        return snapshot_cn_default_params(universe or 'main', merged_overrides)
     raise ValueError(f'未知市场: {market}')
 
 
@@ -211,6 +220,8 @@ def build_engine_bundle(
             merged_params['force_flat_in_bear'] = bool(cn_reg_cfg['force_flat_in_bear'])
         if 'light_bear_rs_pct' in cn_reg_cfg:
             merged_params['light_bear_rs_pct'] = float(cn_reg_cfg['light_bear_rs_pct'])
+        if 'guarded_bear_rs_pct' in cn_reg_cfg:
+            merged_params['guarded_bear_rs_pct'] = float(cn_reg_cfg['guarded_bear_rs_pct'])
 
         rules = CNMarketRules(
             board=universe,
@@ -219,7 +230,9 @@ def build_engine_bundle(
             stamp_tax=float(merged_params.get('stamp_tax', 0.0005)),
             names=names,
         )
-        exit_plugin = CNLayeredExitPlugin(check_trailing_and_time=(strategy_id == 'cn_rs_momentum'))
+        exit_plugin = CNLayeredExitPlugin(
+            check_trailing_and_time=(strategy_id in ('cn_rs_momentum', 'cn_n_wave'))
+        )
         return EngineBundle(
             market='cn',
             strategy=strat,

@@ -14,6 +14,7 @@ import {
   listFactorCombos,
   saveFactorCombo,
   deleteFactorCombo,
+  US_CORE_UNIVERSE,
   getConfig,
   type BacktestHistoryItem,
   type FactorCombo,
@@ -32,17 +33,7 @@ const US_BT_RULES = [
   '在「高级设置」中覆盖的市值、止损与实验因子仅作用于本次回测，不会改动模拟盘或系统配置。',
 ]
 
-const UNIVERSES: { key: ScanUniverse; label: string; desc: string }[] = [
-  { key: 'sp500+ndx',             label: 'SP500+NDX',  desc: '默认大盘核心池（标普500 + 纳指100）' },
-  { key: 'sp500',                 label: 'SP500',      desc: '标普 500 成分股' },
-  { key: 'nasdaq100',             label: 'NDX',        desc: '纳斯达克 100 科技成长池' },
-  { key: 'russell2000',           label: 'Russell2000', desc: '罗素 2000 小盘成长池' },
-  { key: 'sp500+ndx+russell2000', label: '三池合并',    desc: 'SP500 + NDX + Russell2000 全覆盖' },
-]
-
-const UNIVERSE_LABEL_MAP: Record<string, string> = Object.fromEntries(
-  UNIVERSES.map(u => [u.key, u.label])
-)
+const US_CORE_DESC = '美股核心池（标普500 + 纳指100 + 自选扩展）'
 
 const PERIODS = [
   { key: '3mo', label: '近3月' },
@@ -186,7 +177,7 @@ function EquityChart({ data }: { data: { date: string; equity: number; spy_equit
       tooltipBg: ct.tooltipBg,
       tooltipBorder: ct.tooltipBorder,
       tooltipText: ct.tooltipText,
-      strategy: ct.isLight ? '#ea580c' : '#f97316',
+      strategy: ct.accent,
       spy: ct.isLight ? '#64748b' : '#94a3b8',
     }
   }, [ct])
@@ -396,7 +387,7 @@ function BacktestResult({ taskId, onCompleted }: { taskId: string; onCompleted?:
     : trades.length
       ? Math.round(trades.reduce((acc, t) => acc + (Number(t.days_held) || 0), 0) / trades.length)
       : 0
-  const poolLabel = UNIVERSE_LABEL_MAP[s.universe] ?? s.universe
+  const poolLabel = '美股核心池'
   const exitLabel = s.exit_mode === 'simple' ? '精简 EMA21' : '多层风控止损'
 
   return (
@@ -645,12 +636,11 @@ export default function Backtest() {
     const loaded = loadStored('bt_params', DEFAULT_PARAMS)
     // 兼容旧版 localStorage 可能留存的 '1mo' 或空日期
     const validPeriods = new Set(PERIODS.map(p => p.key))
-    const validUniverses = new Set(UNIVERSES.map(u => u.key))
     return {
       ...DEFAULT_PARAMS,
       ...loaded,
       period: validPeriods.has(loaded.period) ? loaded.period : '2y',
-      universe: validUniverses.has(loaded.universe) ? loaded.universe : 'sp500+ndx',
+      universe: US_CORE_UNIVERSE,
       exit_mode: loaded.exit_mode === 'simple' ? 'simple' : 'legacy',
       start: loaded.start || makeDefaultStart(),
       end: loaded.end || dateToStr(new Date()),
@@ -670,8 +660,8 @@ export default function Backtest() {
 
   const { data: cfg } = useQuery({ queryKey: ['config'], queryFn: getConfig, staleTime: 60_000 })
   const { data: freshness } = useQuery({
-    queryKey: ['us-bt-freshness', params.universe],
-    queryFn: () => getDataFreshness(params.universe),
+    queryKey: ['us-bt-freshness', US_CORE_UNIVERSE],
+    queryFn: () => getDataFreshness(US_CORE_UNIVERSE),
     staleTime: 60_000,
   })
   const { data: history = [], refetch: refetchHistory } = useQuery<BacktestHistoryItem[]>({
@@ -742,7 +732,7 @@ export default function Backtest() {
       period: params.useCustomDate ? undefined : params.period,
       start: params.useCustomDate ? params.start : undefined,
       end: params.useCustomDate ? params.end : undefined,
-      universe: params.universe,
+      universe: US_CORE_UNIVERSE,
       top_n: params.top_n,
       initial_cash: params.initial_cash,
       position_pct: params.position_pct_ui / 100,
@@ -792,7 +782,6 @@ export default function Backtest() {
     },
   })
 
-  const currentUniverse = UNIVERSES.find(u => u.key === params.universe) ?? UNIVERSES[0]
   const localAvailCount = freshness
     ? freshness.up_to_date_count + freshness.behind_recent_count + freshness.long_stale_count
     : null
@@ -849,7 +838,7 @@ export default function Backtest() {
               <PageRuleTip title="美股策略回测规则与边界" items={US_BT_RULES} />
             </div>
             <p className="text-xs text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-              <span>{currentUniverse.desc} · RS 动量（客观严格单路）</span>
+              <span>{US_CORE_DESC} · RS 动量（客观严格单路）</span>
               {freshness && localAvailCount != null && (
                 <span>
                   · 本地可用 {localAvailCount}/{freshness.total_symbols} 只
@@ -862,24 +851,6 @@ export default function Backtest() {
                 </Link>
               )}
             </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1 bg-slate-900/60 p-1 rounded-lg border border-slate-700">
-            {UNIVERSES.map(u => (
-              <button
-                key={u.key}
-                type="button"
-                title={u.desc}
-                onClick={() => setParams(p => ({ ...p, universe: u.key }))}
-                className={`px-2.5 py-1.5 text-xs rounded-md font-medium transition-colors whitespace-nowrap ${
-                  params.universe === u.key
-                    ? 'bg-blue-600 text-white'
-                    : 'text-slate-300 hover:bg-slate-700'
-                }`}
-              >
-                {u.label}
-              </button>
-            ))}
           </div>
         </div>
 
@@ -1088,7 +1059,7 @@ export default function Backtest() {
                 />
               </div>
               <div className="text-xs text-slate-400 pb-1.5">
-                提示：切到 Russell2000 小盘池时可将最小市值调为 0 或 1（$B）。
+                提示：设为 0 可取消对应市值上下限约束（$B）。
               </div>
             </div>
 
@@ -1364,7 +1335,7 @@ export default function Backtest() {
           <table className="w-full text-xs">
             <thead>
               <tr className="text-slate-400 border-b border-slate-700">
-                {['时间', '股票池', '模式 / 插件', '区间', '总收益', '超额收益', 'Sharpe', '最大回撤', '操作'].map(h => (
+                {['时间', '模式 / 插件', '区间', '总收益', '超额收益', 'Sharpe', '最大回撤', '操作'].map(h => (
                   <th key={h} className="text-left px-2.5 py-1.5 font-medium whitespace-nowrap">{h}</th>
                 ))}
               </tr>
@@ -1381,9 +1352,6 @@ export default function Backtest() {
                     }`}
                   >
                     <td className="px-2.5 py-2 text-slate-400 whitespace-nowrap font-mono">{item.created_at}</td>
-                    <td className="px-2.5 py-2 text-slate-200 whitespace-nowrap font-medium">
-                      {UNIVERSE_LABEL_MAP[item.universe] ?? item.universe}
-                    </td>
                     <td className="px-2.5 py-2 whitespace-nowrap">
                       <div className="flex flex-wrap items-center gap-1">
                         <span className="px-1.5 py-0.5 rounded bg-slate-700/70 border border-slate-600 text-slate-300">

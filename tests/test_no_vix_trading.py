@@ -57,10 +57,15 @@ class NoVixTradingTests(unittest.TestCase):
                     'get_sp500_tickers',
                     side_effect=lambda extra=None, local_only=False: universe._append_extra(['AAPL', '^VIX'], extra),
                 ),
+                patch.object(
+                    universe,
+                    'get_nasdaq100_tickers',
+                    side_effect=lambda extra=None, local_only=False: universe._append_extra(['AAPL'], extra),
+                ),
             ):
                 loaded_extra = universe.load_extra_tickers()
                 self.assertEqual(loaded_extra, ['NVDA', 'AMD'])
-                all_t = universe.get_tickers('sp500', extra=['VIX', '^VIX', 'MSFT'])
+                all_t = universe.get_tickers('sp500+ndx', extra=['VIX', '^VIX', 'MSFT'])
                 self.assertEqual(all_t, ['AAPL', 'MSFT', 'NVDA', 'AMD'])
         finally:
             Path(tmp_path).unlink(missing_ok=True)
@@ -96,7 +101,7 @@ class NoVixTradingTests(unittest.TestCase):
             result = backtest_rs.run_backtest(
                 start=str(idx[200].date()),
                 end=str(idx[-1].date()),
-                universe='sp500',
+                universe='sp500+ndx',
                 pool_mode='strict',
                 daily=True,
                 min_cap_b=None,
@@ -147,7 +152,7 @@ class NoVixTradingTests(unittest.TestCase):
             patch.object(auto_trader, 'get_stock_info', return_value={'NVDA': {'market_cap_b': 2000.0, 'sector': 'Technology', 'industry': 'Semiconductors'}}),
             patch.object(auto_trader, 'prefetch_earnings', return_value={}),
         ):
-            sig = auto_trader.scan_signals(held_symbols=['^VIX'], universe='sp500')
+            sig = auto_trader.scan_signals(held_symbols=['^VIX'], universe='sp500+ndx')
 
         self.assertNotIn('^VIX', [b['symbol'] for b in sig['buy']])
         self.assertNotIn('^VIX', sig['_prices'])
@@ -196,7 +201,7 @@ class NoVixTradingTests(unittest.TestCase):
             patch('core.engine.runner.get_stock_info', return_value={'NVDA': {'market_cap_b': 2000.0, 'sector': 'Technology', 'industry': 'Semiconductors'}}),
         ):
             ctx = build_us_context(
-                universe='sp500',
+                universe='sp500+ndx',
                 start_date=str(idx[200].date()),
                 preloaded_data=fake_data,
                 auto_update=False,

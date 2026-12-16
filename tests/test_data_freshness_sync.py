@@ -260,6 +260,14 @@ class DecoupledScanAndSyncApiTests(unittest.TestCase):
             r_cancel = client.post('/api/factors/sync/cancel')
             self.assertEqual(r_cancel.status_code, 200)
 
+        r_removed_universes = client.get('/api/factors/universes')
+        self.assertEqual(r_removed_universes.status_code, 404)
+
+        for bad_u in ('sp500', 'nasdaq100'):
+            self.assertEqual(client.get(f'/api/factors/scan?universe={bad_u}').status_code, 400)
+            self.assertEqual(client.get(f'/api/factors/freshness?universe={bad_u}').status_code, 400)
+            self.assertEqual(client.post('/api/factors/sync', json={'universe': bad_u}).status_code, 400)
+
         r_missing_api = client.get('/api/does-not-exist')
         self.assertEqual(r_missing_api.status_code, 404)
 

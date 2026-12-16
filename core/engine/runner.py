@@ -13,7 +13,7 @@ from core.cn_regime import compute_cn_regime_series
 from core.cn_universe import get_cn_names, get_cn_tickers
 from core.data_store import DataStore
 from core.market_regime import compute_mss_series
-from core.universe import get_stock_info, get_tickers, is_non_tradable_symbol
+from core.universe import US_CORE_UNIVERSE, get_stock_info, get_tickers, is_non_tradable_symbol, normalize_us_universe
 from strategies.factors.atr import compute_atr
 from .plugins import EngineBundle
 from .types import (
@@ -40,8 +40,8 @@ def _last_known_close(df: pd.DataFrame | None, as_of: pd.Timestamp, fallback: fl
 
 
 def build_us_context(
-    universe: str,
-    start_date: str,
+    universe: str = US_CORE_UNIVERSE,
+    start_date: str = '',
     end_date: str | None = None,
     *,
     held_symbols: list[str] | None = None,
@@ -55,6 +55,7 @@ def build_us_context(
     local_only_info: bool | None = None,
 ) -> MarketContext:
     """预加载美股行情与技术指标上下文（同市场多组合可共享复用）。"""
+    universe = normalize_us_universe(universe)
     local_only = not auto_update
     tickers = list(tickers_override) if tickers_override is not None else get_tickers(universe, local_only=local_only)
     all_syms = list(dict.fromkeys(tickers + list(held_symbols or []) + ['SPY', '^VIX']))

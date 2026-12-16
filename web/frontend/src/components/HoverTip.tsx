@@ -94,16 +94,24 @@ export function HoverTip({
   useEffect(() => {
     if (!open) return
     const handleClose = () => setOpen(false)
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null
+      if (!target) return
+      if (anchorRef.current?.contains(target) || tipRef.current?.contains(target)) return
+      setOpen(false)
+    }
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setOpen(false)
     }
     window.addEventListener('scroll', handleClose, true)
     window.addEventListener('resize', updatePos)
     window.addEventListener('keydown', handleKey)
+    document.addEventListener('pointerdown', handlePointerDown, true)
     return () => {
       window.removeEventListener('scroll', handleClose, true)
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('keydown', handleKey)
+      document.removeEventListener('pointerdown', handlePointerDown, true)
     }
   }, [open, updatePos])
 
@@ -119,6 +127,12 @@ export function HoverTip({
       onMouseLeave={() => setOpen(false)}
       onFocus={() => setOpen(true)}
       onBlur={() => setOpen(false)}
+      onClick={e => {
+        // 仅在触摸或非原生交互控件上支持点按切换，避免阻断内部按钮/链接操作
+        const target = e.target as HTMLElement | null
+        if (target?.closest('a,button,input,select,textarea')) return
+        setOpen(prev => !prev)
+      }}
     >
       {children}
       {open &&
@@ -134,7 +148,7 @@ export function HoverTip({
               zIndex: 9999,
               opacity: coords.ready ? 1 : 0,
             }}
-            className={`pointer-events-none ${widthClass} rounded-lg border border-slate-600 bg-slate-800 px-3 py-2.5 text-left text-xs leading-relaxed text-slate-200 shadow-2xl transition-opacity duration-120`}
+            className={`hover-tip-popover pointer-events-none ${widthClass} max-w-[calc(100vw-24px)] rounded-lg border border-slate-600 bg-slate-800 ring-1 ring-black/10 px-3 py-2.5 text-left text-xs leading-relaxed text-slate-200 shadow-2xl`}
           >
             {title && <div className="font-semibold text-slate-100 mb-1">{title}</div>}
             {body && <div className="text-slate-300 font-normal whitespace-normal">{body}</div>}

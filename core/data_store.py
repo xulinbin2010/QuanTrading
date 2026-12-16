@@ -47,7 +47,7 @@ _PARQUET_LAST_DATE_MTIME_CACHE: dict[str, tuple[int, date | None]] = {}
 
 # 关键宏观指数与行业 ETF（供定时补数与健康检查复用，不含杠杆 ETF）
 KEY_ETF_SYMBOLS: tuple[str, ...] = (
-    'SPY', 'QQQ', 'IWM', '^VIX',
+    'SPY', 'QQQ', '^VIX',
     'XLB', 'XLC', 'XLE', 'XLF', 'XLI', 'XLK', 'XLP', 'XLRE', 'XLU', 'XLV', 'XLY',
 )
 
@@ -1273,14 +1273,14 @@ def run_cli(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format='%(message)s')
 
     parser = argparse.ArgumentParser(description='美股 Parquet 行情补齐与增量更新工具')
-    parser.add_argument('--universe', default='sp500+ndx',
-                        help='股票池（默认 sp500+ndx）')
+    parser.add_argument('--universe', default='sp500+ndx', choices=['sp500+ndx'],
+                        help='美股固定核心池（sp500+ndx：标普500 + 纳指100 + 自选扩展）')
     parser.add_argument('--start', default='2022-01-01',
                         help='新股/首次下载历史起始日期（默认 2022-01-01）')
     parser.add_argument('--end', default=None,
                         help='结束日期（默认最近已收盘美股交易日）')
     parser.add_argument('--include-key-etfs', action='store_true',
-                        help='同时补齐关键宽基指数与行业 ETF（SPY/QQQ/IWM/^VIX/11行业ETF）')
+                        help='同时补齐关键宽基指数与行业 ETF（SPY/QQQ/^VIX/11行业ETF）')
     parser.add_argument('--check-gaps', action='store_true',
                         help='对照 SPY 交易日历检测并补齐近一年内丢失的中间交易日空洞')
     parser.add_argument('--full-history', action='store_true',

@@ -27,6 +27,7 @@ from core.cn_data_store import AStockDataStore
 from core.cn_market import VALID_CN_BOARDS, get_board_config
 from core.cn_regime import latest_cn_regime_snapshot
 from core.data_store import DataStore
+from core.universe import US_CORE_UNIVERSE, US_CORE_UNIVERSE_LABEL, normalize_us_universe
 from core.engine import (
     BulletState,
     DailyPortfolioEngine,
@@ -351,10 +352,7 @@ def list_strategies_meta(market: str | None = None) -> dict[str, Any]:
         'strategies': list_strategies(market=market, include_backtest_only=False),
         'plugins': list_plugins(market=market),
         'us_universes': [
-            {'key': 'sp500+ndx', 'label': 'S&P 500 + NASDAQ 100（推荐）'},
-            {'key': 'sp500', 'label': 'S&P 500'},
-            {'key': 'nasdaq100', 'label': 'NASDAQ 100'},
-            {'key': 'russell2000', 'label': 'Russell 2000'},
+            {'key': US_CORE_UNIVERSE, 'label': f'{US_CORE_UNIVERSE_LABEL}（标普500 + 纳指100 + 自选扩展）'},
         ],
         'cn_boards': [
             {
@@ -394,7 +392,7 @@ def list_portfolios(
             'is_primary': p['is_primary'],
             'universe': p['universe'],
             'universe_label': (
-                get_board_config(p['universe'])['name'] if p['market'] == 'cn' else p['universe']
+                get_board_config(p['universe'])['name'] if p['market'] == 'cn' else US_CORE_UNIVERSE_LABEL
             ),
             'start_date': p['start_date'],
             'forward_start_date': p['forward_start_date'],
@@ -447,6 +445,7 @@ def create_portfolio(
         if 'cn_regime' not in plug_cfg:
             plug_cfg['cn_regime'] = {'bear_mode': 'strict_zero', 'force_flat_in_bear': False}
     else:
+        universe = normalize_us_universe(universe)
         if 'panic_bullet' not in plug_cfg:
             plug_cfg['panic_bullet'] = {'enabled': False, 'reserve_pct': 0.10}
         elif plug_cfg['panic_bullet'].get('enabled'):
@@ -931,7 +930,7 @@ def get_portfolio_detail(
             'is_primary': p['is_primary'],
             'universe': p['universe'],
             'universe_label': (
-                get_board_config(p['universe'])['name'] if p['market'] == 'cn' else p['universe']
+                get_board_config(p['universe'])['name'] if p['market'] == 'cn' else US_CORE_UNIVERSE_LABEL
             ),
             'bench_name': 'SPY' if p['market'] == 'us' else get_board_config(p['universe'])['benchmark_name'],
             'start_date': p['start_date'],

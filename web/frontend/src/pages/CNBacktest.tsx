@@ -11,6 +11,7 @@ import {
   type CNBearMode,
   type CNBoardInfo,
   type CNBoardKey,
+  type CNNEntryMode,
   type CNStrategyKey,
 } from '../api/client'
 import { queryKeys } from '../api/queryKeys'
@@ -44,6 +45,10 @@ const CN_TOOLTIPS = {
   cn_rotation: {
     title: '周期动能轮动',
     body: '每隔「调仓周期」个交易日对本板块全部可交易股票做横截面打分排名（20日超额 30% + 60日超额 25% + 5日超额 15% + 20日趋势平滑度 R² 15% + 量能比 15%，映射 0–10 分），T+1 开盘调仓持有得分前 TopN 标的；跌出候选池或触及硬止损时卖出换仓。',
+  },
+  cn_n_wave: {
+    title: '首板回踩 N 字突破',
+    body: '识别放量真换手首板/起爆大阳（剔除一字闷板与高位末棒），随后在 2~N 日回踩期内严守首板开盘价成本底线并缩量洗清浮筹，待 T 日右侧转阳点火（主板/科创默认放量反包突破颈线，创业板默认缩量回踩站回 EMA7）时 T+1 开盘介入二波，配合 12 日紧凑时间止损与移动止盈。',
   },
   regime_enabled: {
     title: '三级大盘温度自适应风控',
@@ -80,6 +85,18 @@ const CN_TOOLTIPS = {
   rotation_top_n: {
     title: '轮动 TopN',
     body: '每次调仓时选取综合动能评分排名前 N 位的股票作为目标持仓池（实际持仓数同时受「最大持仓」和大盘温度仓位上限约束）。',
+  },
+  n_entry_mode: {
+    title: 'N 字二波买点模式',
+    body: '自适应：主板/科创采用「放量反包突破」，创业板采用「缩量回踩转阳」；也可手动固定为放量反包、回踩转阳或双买点融合。',
+  },
+  max_pullback_days: {
+    title: '最大回踩天数',
+    body: '从放量首板/起爆日算起，允许缩量消化整理的最大交易日窗口（默认 10 日，区间 2 ~ N 日且期间收盘不破首板开盘价）。',
+  },
+  shrink_vol_ratio: {
+    title: '缩量阈值%',
+    body: '回踩洗盘期最低单日成交量相对于首板当日成交量的上限比例（默认 60%，越低代表浮筹洗盘越彻底）。',
   },
 } as const
 
@@ -166,7 +183,9 @@ function formatRegimeTag(p: {
 }) {
   if (p.bear_mode === 'off' || p.regime_enabled === false) return '关闭风控'
   const parts: string[] = []
-  if (p.bear_mode === 'light_bear') {
+  if (p.bear_mode === 'guarded_bear') {
+    parts.push('受控轻仓(熔断0仓)')
+  } else if (p.bear_mode === 'light_bear') {
     parts.push('弱市轻仓(1槽)')
   } else if (p.bear_mode === 'strict_zero' || p.force_flat_in_bear) {
     parts.push('严格0仓')
@@ -325,6 +344,9 @@ export default function CNBacktest() {
   const [trailStopPct, setTrailStopPct] = useState(-6)
   const [rebalanceDays, setRebalanceDays] = useState(10)
   const [rotationTopN, setRotationTopN] = useState(5)
+  const [nEntryMode, setNEntryMode] = useState<CNNEntryMode>('auto')
+  const [maxPullbackDays, setMaxPullbackDays] = useState(10)
+  const [shrinkVolPct, setShrinkVolPct] = useState(60)
   const [bearMode, setBearMode] = useState<CNBearMode>('strict_zero')
   const [enableBreadthOverride, setEnableBreadthOverride] = useState(false)
   const [breadthOverridePct, setBreadthOverridePct] = useState(55)
@@ -378,6 +400,9 @@ export default function CNBacktest() {
       rs_period: rsPeriod,
       rebalance_days: rebalanceDays,
       rotation_top_n: rotationTopN,
+      n_entry_mode: nEntryMode,
+      max_pullback_days: maxPullbackDays,
+      shrink_vol_ratio: shrinkVolPct / 100,
       regime_enabled: bearMode !== 'off',
       bear_mode: bearMode,
       breadth_override_pct: bearMode !== 'off' && enableBreadthOverride ? breadthOverridePct / 100 : null,
@@ -424,10 +449,11 @@ export default function CNBacktest() {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 pt-2 border-t border-slate-700/70">
           <div>
             <label className="block text-xs text-slate-400 mb-1">策略模式</label>
-            <div className="flex gap-1.5">
+            <div className="flex gap-1">
               {[
-                { key: 'cn_rs_momentum' as CNStrategyKey, label: 'RS 趋势动量', tip: CN_TOOLTIPS.cn_rs_momentum },
-                { key: 'cn_rotation' as CNStrategyKey, label: '周期动能轮动', tip: CN_TOOLTIPS.cn_rotation },
+                { key: 'cn_rs_momentum' as CNStrategyKey, label: 'RS动量', tip: CN_TOOLTIPS.cn_rs_momentum },
+                { key: 'cn_n_wave' as CNStrategyKey, label: '首板N字', tip: CN_TOOLTIPS.cn_n_wave },
+                { key: 'cn_rotation' as CNStrategyKey, label: '周期轮动', tip: CN_TOOLTIPS.cn_rotation },
               ].map((st, idx) => (
                 <HoverTip
                   key={st.key}
@@ -435,12 +461,12 @@ export default function CNBacktest() {
                   body={st.tip.body}
                   placement="bottom"
                   align={idx === 0 ? 'left' : 'center'}
-                  className="flex-1"
+                  className="flex-1 min-w-0"
                 >
                   <button
                     type="button"
                     onClick={() => setStrategy(st.key)}
-                    className={`w-full px-2.5 py-1.5 text-xs rounded border transition-colors ${
+                    className={`w-full px-1.5 py-1.5 text-xs whitespace-nowrap rounded border transition-colors ${
                       strategy === st.key
                         ? 'bg-blue-600 border-blue-500 text-white font-medium'
                         : 'bg-slate-700/60 border-slate-600 text-slate-300 hover:bg-slate-700'
@@ -572,6 +598,59 @@ export default function CNBacktest() {
                 />
               </div>
             </div>
+          ) : strategy === 'cn_n_wave' ? (
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <HoverTip title={CN_TOOLTIPS.n_entry_mode.title} body={CN_TOOLTIPS.n_entry_mode.body} align="right" className="mb-1">
+                  <label className="inline-flex items-center text-xs text-slate-400 cursor-help">
+                    买点模式
+                    <TipHintIcon />
+                  </label>
+                </HoverTip>
+                <select
+                  value={nEntryMode}
+                  onChange={e => setNEntryMode(e.target.value as CNNEntryMode)}
+                  className="w-full px-1.5 py-1.5 text-xs bg-slate-900 border border-slate-600 rounded text-slate-100"
+                >
+                  <option value="auto">自适应</option>
+                  <option value="breakout">放量反包</option>
+                  <option value="pullback">回踩转阳</option>
+                  <option value="combo">双买点</option>
+                </select>
+              </div>
+              <div>
+                <HoverTip title={CN_TOOLTIPS.max_pullback_days.title} body={CN_TOOLTIPS.max_pullback_days.body} align="right" className="mb-1">
+                  <label className="inline-flex items-center text-xs text-slate-400 cursor-help">
+                    回踩窗(日)
+                    <TipHintIcon />
+                  </label>
+                </HoverTip>
+                <input
+                  type="number"
+                  min={3}
+                  max={20}
+                  value={maxPullbackDays}
+                  onChange={e => setMaxPullbackDays(Math.max(3, Math.min(20, Number(e.target.value) || 10)))}
+                  className="w-full px-2 py-1.5 text-xs bg-slate-900 border border-slate-600 rounded text-slate-100"
+                />
+              </div>
+              <div>
+                <HoverTip title={CN_TOOLTIPS.shrink_vol_ratio.title} body={CN_TOOLTIPS.shrink_vol_ratio.body} align="right" className="mb-1">
+                  <label className="inline-flex items-center text-xs text-slate-400 cursor-help">
+                    缩量%
+                    <TipHintIcon />
+                  </label>
+                </HoverTip>
+                <input
+                  type="number"
+                  min={30}
+                  max={90}
+                  value={shrinkVolPct}
+                  onChange={e => setShrinkVolPct(Math.max(30, Math.min(90, Number(e.target.value) || 60)))}
+                  className="w-full px-2 py-1.5 text-xs bg-slate-900 border border-slate-600 rounded text-slate-100"
+                />
+              </div>
+            </div>
           ) : (
             <div className="grid grid-cols-3 gap-2">
               <div>
@@ -628,7 +707,7 @@ export default function CNBacktest() {
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-300">
             <HoverTip
               title={CN_TOOLTIPS.regime_enabled.title}
-              body="严格避险(0仓)：BEAR 期禁开新仓并清仓；弱市轻仓(1槽 Top 5%)：BEAR 期允许保留 1 个高确定性龙头槽位；关闭：裸策略对照。"
+              body="严格避险(0仓)：BEAR 期禁开新仓并清仓；受控轻仓(熔断0仓)：非急跌熔断的慢跌 BEAR 期允许 1 槽 Top 10% 龙头，触发 20 日急跌熔断时强制 0 新仓；弱市轻仓(1槽 Top 5%)：全程 BEAR 允许 1 槽；关闭：裸策略对照。"
               placement="top"
               align="left"
             >
@@ -638,10 +717,11 @@ export default function CNBacktest() {
               </span>
             </HoverTip>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
                   { v: 'strict_zero', label: '严格避险(0仓)' },
+                  { v: 'guarded_bear', label: '受控轻仓(熔断0仓)' },
                   { v: 'light_bear', label: '弱市轻仓(1槽 Top5%)' },
                   { v: 'off', label: '关闭' },
                 ] as const
@@ -736,7 +816,11 @@ export default function CNBacktest() {
                     <td className="px-2.5 py-1.5 text-slate-400">{item.created_at}</td>
                     <td className="px-2.5 py-1.5 text-slate-200">{item.board_name ?? item.board}</td>
                     <td className="px-2.5 py-1.5 text-slate-300">
-                      {item.strategy === 'cn_rotation' ? '周期动能轮动' : 'RS 趋势动量'}
+                      {item.strategy === 'cn_rotation'
+                        ? '周期动能轮动'
+                        : item.strategy === 'cn_n_wave'
+                          ? '首板回踩N字'
+                          : 'RS 趋势动量'}
                     </td>
                     <td className="px-2.5 py-1.5 text-slate-300">
                       {formatRegimeTag(item)}

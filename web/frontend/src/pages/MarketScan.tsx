@@ -3,6 +3,7 @@ import type { ReactNode, ErrorInfo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  US_CORE_UNIVERSE,
   getDataFreshness,
   scanFactors,
 } from '../api/client'
@@ -10,7 +11,6 @@ import SymbolLink from '../components/SymbolLink'
 import { BoolIcon, RsBar } from '../components/DataCells'
 import { HoverTip, PageRuleTip, TipHintIcon } from '../components/HoverTip'
 import { useStockChart } from '../components/StockChartProvider'
-import type { ScanUniverse } from '../api/client'
 
 const US_SCAN_COL_TIPS = {
   rs: { title: 'RS 相对强度', body: '个股 63 日收益率相对 SPY 同期的超额表现（> 0 表示跑赢标普500）。' },
@@ -101,19 +101,11 @@ type SortKey =
   | 'pb_ratio'
   | 'market_cap_b'
 
-const UNIVERSES: { key: ScanUniverse; label: string; sub?: string }[] = [
-  { key: 'sp500+ndx', label: 'SP500+NDX', sub: '默认大盘核心池（约 520 只）' },
-  { key: 'sp500', label: 'SP500' },
-  { key: 'nasdaq100', label: 'NDX' },
-  { key: 'russell2000', label: 'Russell2000', sub: '小盘股池（补数约 1–2 分钟）' },
-  { key: 'sp500+ndx+russell2000', label: '三池合并', sub: 'SP500 + NASDAQ100 + Russell2000（~2500 只）' },
-]
-
 // ── 主页面 ────────────────────────────────────────────────
 
 export default function MarketScan() {
   const navigate = useNavigate()
-  const [universe, setUniverse] = useState<ScanUniverse>('sp500+ndx')
+  const universe = US_CORE_UNIVERSE
   const { openChart } = useStockChart()
   const [showCoverage, setShowCoverage] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -276,14 +268,15 @@ export default function MarketScan() {
         </div>
       )}
 
-      {/* 标题与股票池切换 */}
-      <div className="flex flex-col gap-3">
+      {/* 标题与本地因子概览 */}
+      <div className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <h1 className="text-lg font-semibold text-white">市场扫描（纯本地因子计算）</h1>
+            <h1 className="text-lg font-semibold text-white">市场扫描（美股核心池）</h1>
             <PageRuleTip
               title="美股市场扫描规则"
               items={[
+                '固定覆盖美股核心池（标普500 + 纳指100 + 自选扩展）。',
                 '仅基于本地 Parquet 缓存计算因子，打开页面不会自动联网；如需补齐 K 线请前往「任务调度」。',
                 '「目标收盘日」严格按美东 16:15 后且跳过周末及 NYSE 节假日判定，盘中绝不写入未收盘 K 线；点击任意股票行弹出 K 线与基本面详情。',
                 ...Object.entries(scanResult?.sources ?? {}).map(
@@ -296,29 +289,6 @@ export default function MarketScan() {
             {lastScan && <span>因子计算：{lastScan}</span>}
             <span>总池 {scanResult?.universe_count ?? freshness?.total_symbols ?? '—'} · 有效 {totalScanned} · 未覆盖 {scanResult?.uncovered_count ?? '—'}</span>
           </div>
-        </div>
-
-        <div className="flex flex-wrap gap-1.5">
-          {UNIVERSES.map(u => (
-            <button
-              key={u.key}
-              onClick={() => {
-                if (u.key !== universe) {
-                  setUniverse(u.key)
-                  setRefreshError(null)
-                  setVisibleLimit(100)
-                }
-              }}
-              title={u.sub}
-              className={`whitespace-nowrap px-2.5 py-1 text-xs rounded transition-colors border ${
-                universe === u.key
-                  ? 'bg-blue-600 border-blue-500 text-white'
-                  : 'bg-slate-700 border-slate-600 text-slate-400 hover:text-white hover:border-slate-400'
-              }`}
-            >
-              {u.label}
-            </button>
-          ))}
         </div>
       </div>
 

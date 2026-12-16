@@ -16,7 +16,7 @@ from core.engine import (
     build_us_context,
     calc_us_commission,
 )
-from core.universe import get_tickers
+from core.universe import US_CORE_UNIVERSE, get_tickers, normalize_us_universe
 from core.fmt import lj, rj
 from strategies.registry import build_engine_bundle, snapshot_us_default_params
 import config
@@ -173,7 +173,7 @@ def run_backtest(
     top: int = 10,
     start: str = None,
     end: str = None,
-    universe: str = 'sp500+ndx',
+    universe: str = US_CORE_UNIVERSE,
     daily: bool = False,
     pool_mode: str = 'strict',          # 统一客观严格单路（保留参数兼容旧调用，固定走 strict）
 
@@ -210,6 +210,7 @@ def run_backtest(
 ) -> dict:
     """纯计算函数，委托至统一日线引擎（DailyPortfolioEngine），返回标准回测结果字典。"""
     del pool_mode
+    universe = normalize_us_universe(universe)
     MAX_POSITIONS = top if top > 0 else config.MAX_POSITIONS
     INITIAL_CASH = float(initial_cash) if (initial_cash is not None and float(initial_cash) > 0) else float(config.INITIAL_CASH)
 

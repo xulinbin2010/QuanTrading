@@ -8,7 +8,7 @@
   4. 更新时效    最新数据 vs SPY 最新日期 (gap > 4d)
   5. 成交量异常  单日成交量 > 10x 近 20 日中位数 (可能拆股)
   6. pkl 缓存陈旧  earnings/insider/stock_info 超 TTL 未刷新
-  7. 关键资产存在性  SPY / QQQ / IWM / ^VIX / 行业 ETF 必须存在
+  7. 关键资产存在性  SPY / QQQ / ^VIX / 行业 ETF 必须存在
 
 用法：
   uv run python -m tools.data_health                        # 仅扫描，输出报告
@@ -45,7 +45,7 @@ LOGS_DIR   = ROOT / 'logs'
 REPORT_DIR = ROOT / 'data'
 
 # ── 关键资产清单（宽基指数与行业 ETF，不含杠杆 ETF）─────────
-CRITICAL_ASSETS = ['SPY', 'QQQ', 'IWM', '^VIX']
+CRITICAL_ASSETS = ['SPY', 'QQQ', '^VIX']
 SECTOR_ETFS     = ['XLB', 'XLC', 'XLE', 'XLF', 'XLI', 'XLK', 'XLP', 'XLRE', 'XLU', 'XLV', 'XLY']
 
 # ── pkl 缓存路径与 TTL ────────────────────────────────────────
@@ -482,7 +482,7 @@ def _resolve_scope(scope: str, critical_only: bool, extra_symbols: list[str]) ->
         return [s.upper() for s in extra_symbols]
 
     base = list(dict.fromkeys(CRITICAL_ASSETS + SECTOR_ETFS))
-    if scope in ('full', 'sp500', 'all'):
+    if scope in ('full', 'all'):
         parquet_syms = sorted(p.stem for p in DATA_DIR.glob('*.parquet'))
         return list(dict.fromkeys(base + parquet_syms))
     if scope == 'etf':
@@ -552,10 +552,10 @@ def main():
     parser = argparse.ArgumentParser(description='数据健康检查 + 自动修复')
     parser.add_argument('--fix',          action='store_true', help='自动修复发现的问题')
     parser.add_argument('--use-ibkr',     action='store_true', help='修复时用 IBKR 作为 yfinance 的备用数据源')
-    parser.add_argument('--critical-only',action='store_true', help='只检查关键资产（SPY/QQQ/IWM/VIX/行业ETF）')
+    parser.add_argument('--critical-only',action='store_true', help='只检查关键资产（SPY/QQQ/VIX/行业ETF）')
     parser.add_argument('--scope',        default='full',
-                        choices=['full', 'etf', 'sp500'],
-                        help='检查范围：full=全库 etf=仅指数与行业ETF sp500=S&P500')
+                        choices=['full', 'etf'],
+                        help='检查范围：full=全库 etf=仅指数与行业ETF')
     parser.add_argument('--symbols',      nargs='+', help='只检查指定标的')
     parser.add_argument('--no-holes',     action='store_true', help='跳过数据空洞检查（较慢）')
     parser.add_argument('--no-volume',    action='store_true', help='跳过成交量异常检查')

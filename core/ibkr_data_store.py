@@ -254,7 +254,6 @@ class IBKRDataStore:
             '^VIX3M': ('VIX3M', 'CBOE'),
             '^GSPC': ('SPX', 'CBOE'),
             '^NDX': ('NDX', 'NASDAQ'),
-            '^RUT': ('RUT', 'RUSSELL'),
         }
         if sym in index_map:
             ib_sym, exchange = index_map[sym]
@@ -382,7 +381,8 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(description='IBKR 历史数据更新工具')
     parser.add_argument('--symbols', nargs='+', help='股票代码列表')
-    parser.add_argument('--universe', default='sp500', help='股票池（sp500/nasdaq100）')
+    parser.add_argument('--universe', default='sp500+ndx', choices=['sp500+ndx'],
+                        help='美股固定核心池（sp500+ndx）')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=4002)
     args = parser.parse_args()
